@@ -1,0 +1,10 @@
+{
+  "name": "novaplayer-tma-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "NovaPlayer Telegram Mini App (v1)",
+  "scripts": {
+    "preview": "python3 -m http.server 4173",
+    "start": "npx --yes serve -l 4173 ."
+  }
+}

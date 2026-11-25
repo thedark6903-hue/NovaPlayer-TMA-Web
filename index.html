@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#121212" />
+  <title>NovaPlayer — Telegram Mini App</title>
+  <!-- Official Telegram Mini App SDK -->
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-root">
+    <!-- ==================== HOME SCREEN ==================== -->
+    <section id="home-screen" class="screen screen-active" aria-label="Home">
+      <header class="top-app-bar">
+        <h1 class="app-bar-title">Movies</h1>
+
+        <div class="app-bar-actions">
+          <!-- Qualifying Video Ad / Reward Unlock Counter -->
+          <button
+            id="home-count-badge"
+            type="button"
+            class="count-badge"
+            title="Reward unlock count"
+          >
+            Count: <span id="home-count-value">0</span>
+          </button>
+
+          <!-- Remaining Unlocked Time Indicator -->
+          <button
+            id="home-timer-badge"
+            type="button"
+            class="timer-badge"
+            title="Remaining unlocked playback time"
+          >
+            <svg class="icon-14 icon-accent" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 1a9 9 0 0 0-9 9c0 3.74 2.28 6.95 5.53 8.3L8 21h8l-.53-2.7A9.004 9.004 0 0 0 21 10a9 9 0 0 0-9-9zm0 16a7 7 0 1 1 0-14 7 7 0 0 1 0 14zm.5-11H11v5l4.25 2.52.75-1.23-3.5-2.04V6z"/>
+            </svg>
+            <span id="home-timer-value">10:00</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="home-content">
+        <!-- Empty / Initial File Picker State -->
+        <div id="empty-state" class="empty-state">
+          <svg class="empty-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-8 12.5v-9l6 4.5-6 4.5z"/>
+          </svg>
+          <p class="empty-title">No videos selected</p>
+          <p class="empty-subtitle">Select a video file from your device to start playing.</p>
+          <button id="empty-pick-btn" type="button" class="primary-white-btn">
+            Choose Video
+          </button>
+        </div>
+
+        <!-- User-Selected Videos List -->
+        <div id="video-list-container" class="video-list-container hidden">
+          <h2 class="section-heading">Videos</h2>
+          <div id="video-list" class="video-list"></div>
+        </div>
+      </main>
+
+      <!-- Floating Action Button (Choose Video) -->
+      <button
+        id="fab-pick-video"
+        type="button"
+        class="fab-btn"
+        aria-label="Choose Video"
+        title="Choose Video"
+      >
+        <svg viewBox="0 0 24 24" fill="currentColor" width="24" height="24" aria-hidden="true">
+          <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>
+        </svg>
+      </button>
+
+      <!-- Hidden Browser File Picker (User-initiated) -->
+      <input
+        id="video-file-input"
+        type="file"
+        accept="video/*"
+        multiple
+        class="hidden-input"
+      />
+    </section>
+
+    <!-- ==================== PLAYER SCREEN ==================== -->
+    <section id="player-screen" class="screen player-screen" aria-label="Video Player">
+      <div id="player-stage" class="player-stage">
+        <video
+          id="video-element"
+          class="video-surface fit-contain"
+          playsinline
+          webkit-playsinline
+          preload="metadata"
+        ></video>
+
+        <!-- Buffering / Loading Spinner -->
+        <div id="player-loading" class="player-loading hidden" aria-label="Loading">
+          <div class="spinner"></div>
+        </div>
+
+        <!-- Tap & Controls Overlay -->
+        <div id="player-controls-overlay" class="player-controls-overlay">
+          <!-- Top Bar -->
+          <div class="player-top-bar">
+            <button id="player-back-btn" type="button" class="icon-btn" aria-label="Back">
+              <svg viewBox="0 0 24 24" fill="currentColor" width="24" height="24">
+                <path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>
+              </svg>
+            </button>
+
+            <div id="player-video-title" class="player-title">Video</div>
+
+            <!-- Unlocked Playback Time Badge (+10m) -->
+            <button
+              id="player-timer-badge"
+              type="button"
+              class="player-timer-badge"
+              title="Unlocked playback time"
+            >
+              <svg class="icon-14 icon-accent" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zM9 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H9V6zm3 11c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>
+              </svg>
+              <span id="player-timer-value">10:00 (+10m)</span>
+            </button>
+
+            <span class="hw-badge">HW</span>
+
+            <button id="player-resize-btn" type="button" class="icon-btn" aria-label="Aspect Ratio" title="Aspect Ratio">
+              <svg viewBox="0 0 24 24" fill="currentColor" width="22" height="22">
+                <path d="M17 15h2V7c0-1.1-.9-2-2-2H9v2h8v8zM7 17V1H5v4H1v2h4v10c0 1.1.9 2 2 2h10v4h2v-4h4v-2H7z"/>
+              </svg>
+            </button>
+          </div>
+
+          <!-- Center Play/Pause & Seek Controls -->
+          <div class="player-center-controls">
+            <button id="seek-back-btn" type="button" class="seek-btn" aria-label="Rewind 10 seconds" title="Rewind 10s">
+              <svg viewBox="0 0 24 24" fill="currentColor" width="36" height="36">
+                <path d="M11 18V6l-8.5 6 8.5 6zm.5-6 8.5 6V6l-8.5 6z"/>
+              </svg>
+              <span class="seek-label">10</span>
+            </button>
+
+            <button id="play-pause-btn" type="button" class="play-pause-btn" aria-label="Play or Pause">
+              <svg id="icon-play" viewBox="0 0 24 24" fill="currentColor" width="40" height="40">
+                <path d="M8 5v14l11-7z"/>
+              </svg>
+              <svg id="icon-pause" class="hidden" viewBox="0 0 24 24" fill="currentColor" width="40" height="40">
+                <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>
+              </svg>
+            </button>
+
+            <button id="seek-forward-btn" type="button" class="seek-btn" aria-label="Forward 10 seconds" title="Forward 10s">
+              <svg viewBox="0 0 24 24" fill="currentColor" width="36" height="36">
+                <path d="m4 18 8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/>
+              </svg>
+              <span class="seek-label">10</span>
+            </button>
+          </div>
+
+          <!-- Bottom Timeline Bar -->
+          <div class="player-bottom-bar">
+            <div class="seek-row">
+              <span id="current-time-text" class="time-text">00:00</span>
+              <input
+                id="seek-slider"
+                type="range"
+                min="0"
+                max="100"
+                value="0"
+                step="0.1"
+                class="seek-slider"
+                aria-label="Seek video"
+              />
+              <span id="duration-text" class="time-text">00:00</span>
+            </div>
+
+            <div class="bottom-actions-row">
+              <button id="lock-controls-btn" type="button" class="icon-btn" aria-label="Lock controls" title="Lock controls">
+                <svg viewBox="0 0 24 24" fill="currentColor" width="22" height="22">
+                  <path d="M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h1.9c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z"/>
+                </svg>
+              </button>
+
+              <button id="fullscreen-btn" type="button" class="icon-btn" aria-label="Toggle Fullscreen" title="Fullscreen">
+                <svg id="icon-fullscreen-enter" viewBox="0 0 24 24" fill="currentColor" width="24" height="24">
+                  <path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>
+                </svg>
+                <svg id="icon-fullscreen-exit" class="hidden" viewBox="0 0 24 24" fill="currentColor" width="24" height="24">
+                  <path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Lock Mode Floating Unlock Button -->
+        <button id="unlock-controls-btn" type="button" class="unlock-chip hidden" aria-label="Unlock controls">
+          <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20">
+            <path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>
+          </svg>
+          <span>Locked</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- ==================== 10-MINUTE UNLOCK DIALOG ==================== -->
+    <div id="unlock-dialog-backdrop" class="dialog-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="unlock-dialog-title">
+      <div class="dialog-card">
+        <div class="dialog-header">
+          <svg class="icon-24 icon-accent" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zM9 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H9V6zm3 11c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>
+          </svg>
+          <h2 id="unlock-dialog-title" class="dialog-title">Playback Time Expired</h2>
+        </div>
+
+        <p id="unlock-dialog-body" class="dialog-body">
+          Your 10 minutes of unlocked playback has ended. Unlock 10 more minutes of uninterrupted playback to continue.
+        </p>
+        <p class="dialog-subtext">Your current video position is preserved.</p>
+
+        <div class="dialog-actions">
+          <button id="unlock-dialog-close" type="button" class="dialog-text-btn">Close</button>
+          <button id="unlock-dialog-action" type="button" class="dialog-accent-btn">
+            <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18" aria-hidden="true">
+              <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 14.5v-9l6 4.5-6 4.5z"/>
+            </svg>
+            <span>Unlock (+10 Mins)</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== PLAYBACK ERROR DIALOG ==================== -->
+    <div id="error-dialog-backdrop" class="dialog-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="error-dialog-title">
+      <div class="dialog-card">
+        <h2 id="error-dialog-title" class="dialog-title">Playback Error</h2>
+        <p id="error-dialog-message" class="dialog-body">Cannot play this video file.</p>
+        <div class="dialog-actions">
+          <button id="error-dialog-ok" type="button" class="dialog-text-btn accent-text">OK</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== TOAST NOTIFICATION ==================== -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
