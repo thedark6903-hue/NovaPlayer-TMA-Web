@@ -2,8 +2,10 @@ import {
   initTelegramWebApp,
   setBackButtonVisible,
   requestMiniAppFullscreen,
+  getTelegramInitData,
 } from "./telegram.js";
 import * as rewardManager from "./rewardManager.js";
+import * as apiClient from "./apiClient.js";
 
 // ==================== DOM REFERENCES ====================
 const homeScreen = document.getElementById("home-screen");
@@ -48,8 +50,10 @@ const iconFullscreenExit = document.getElementById("icon-fullscreen-exit");
 const unlockControlsBtn = document.getElementById("unlock-controls-btn");
 
 const unlockDialogBackdrop = document.getElementById("unlock-dialog-backdrop");
+const unlockDialogBody = document.getElementById("unlock-dialog-body");
 const unlockDialogClose = document.getElementById("unlock-dialog-close");
 const unlockDialogAction = document.getElementById("unlock-dialog-action");
+const unlockDialogActionLabel = unlockDialogAction.querySelector("span");
 
 const errorDialogBackdrop = document.getElementById("error-dialog-backdrop");
 const errorDialogMessage = document.getElementById("error-dialog-message");
@@ -358,9 +362,34 @@ function updateRewardUi(snapshot) {
   playerTimerValue.textContent = `${snapshot.formattedTime} (+10m)`;
 }
 
+function syncUnlockDialogState() {
+  const configured = rewardManager.isProviderConfigured();
+  if (configured) {
+    unlockDialogBody.textContent =
+      "Your 10 minutes of unlocked playback has ended. Unlock 10 more minutes of uninterrupted playback to continue.";
+    unlockDialogAction.disabled = false;
+    unlockDialogAction.setAttribute("aria-disabled", "false");
+    if (unlockDialogActionLabel) {
+      unlockDialogActionLabel.textContent = "Unlock (+10 Mins)";
+    }
+  } else {
+    unlockDialogBody.textContent =
+      "Rewarded ads are not available yet. Additional playback unlock will be enabled after ad setup is complete.";
+    unlockDialogAction.disabled = true;
+    unlockDialogAction.setAttribute("aria-disabled", "true");
+    if (unlockDialogActionLabel) {
+      unlockDialogActionLabel.textContent = "Ads Not Available Yet";
+    }
+  }
+}
+
 function openUnlockDialog() {
   state.unlockDialogOpen = true;
+  syncUnlockDialogState();
   unlockDialogBackdrop.classList.remove("hidden");
+  if (apiClient.isAuthenticated()) {
+    apiClient.fetchPlaybackStatus().catch(() => {});
+  }
 }
 
 function closeUnlockDialog() {
@@ -368,12 +397,100 @@ function closeUnlockDialog() {
   unlockDialogBackdrop.classList.add("hidden");
 }
 
-function handleUnlockActionRequested() {
-  if (rewardManager.isProviderConfigured()) {
-    // Future ad-provider trigger hook
+let monetagScriptPromise = null;
+let rewardRequestInFlight = false;
+
+function ensureMonetagSdkLoaded(zoneId) {
+  if (!zoneId) {
+    return Promise.reject(new Error("Monetag zone ID is not configured."));
+  }
+  const fnName = `show_${zoneId}`;
+  if (typeof window[fnName] === "function") {
+    return Promise.resolve(window[fnName]);
+  }
+  if (monetagScriptPromise) {
+    return monetagScriptPromise;
+  }
+  monetagScriptPromise = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://libtl.com/sdk.js";
+    script.async = true;
+    script.dataset.zone = zoneId;
+    script.dataset.sdk = fnName;
+    script.onload = () => {
+      if (typeof window[fnName] === "function") {
+        resolve(window[fnName]);
+      } else {
+        monetagScriptPromise = null;
+        reject(new Error("Monetag SDK did not initialize."));
+      }
+    };
+    script.onerror = () => {
+      monetagScriptPromise = null;
+      reject(new Error("Failed to load Monetag SDK."));
+    };
+    document.head.appendChild(script);
+  });
+  return monetagScriptPromise;
+}
+
+async function handleUnlockActionRequested() {
+  if (!rewardManager.isProviderConfigured()) {
+    showToast("Rewarded ads are not available yet.");
     return;
   }
-  showToast("No ad provider integrated yet.");
+
+  if (!apiClient.getCurrentUser()) {
+    showToast("Open inside Telegram to sign in and unlock playback.");
+    return;
+  }
+
+  if (rewardRequestInFlight) {
+    return;
+  }
+  rewardRequestInFlight = true;
+
+  const zoneId = rewardManager.getProviderZoneId();
+  const prevCount = rewardManager.getAdCount();
+  const prevDeadline = rewardManager.getRewardDeadlineMs();
+  let session = null;
+
+  try {
+    const showAd = await ensureMonetagSdkLoaded(zoneId);
+    session = await apiClient.createRewardSession("monetag");
+
+    await showAd({
+      ymid: session.eventId,
+      requestVar: "unlock_10m",
+    });
+
+    // Never trust client-side SDK completion directly; wait for S2S Monetag postback credit
+    showToast("Verifying rewarded ad...");
+    const result = await apiClient.pollForVerifiedReward({
+      previousAdCount: prevCount,
+      previousDeadlineMs: prevDeadline,
+    });
+
+    if (result.credited) {
+      closeUnlockDialog();
+      showToast("+10 minutes playback unlocked.");
+    } else {
+      showToast("Reward verification pending; it will unlock automatically once confirmed.");
+    }
+  } catch {
+    if (session && session.eventId) {
+      await apiClient
+        .submitRewardOutcome({
+          eventId: session.eventId,
+          status: "closed",
+          provider: "monetag",
+        })
+        .catch(() => {});
+    }
+    showToast("Ad was not completed. No playback time added.");
+  } finally {
+    rewardRequestInFlight = false;
+  }
 }
 
 function startPlaybackCountdown() {
@@ -772,6 +889,8 @@ function wireEvents() {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && !videoElement.paused) {
       videoElement.pause();
+    } else if (!document.hidden && apiClient.isAuthenticated()) {
+      apiClient.fetchPlaybackStatus().catch(() => {});
     }
   });
 }
@@ -790,6 +909,35 @@ function initApp() {
 
   rewardManager.init();
   rewardManager.subscribe(updateRewardUi);
+
+  apiClient.initSession({
+    rawInitData: getTelegramInitData(),
+    onConfig: ({ monetagZoneId }) => {
+      rewardManager.setProviderZoneId(monetagZoneId || "");
+      syncUnlockDialogState();
+      if (monetagZoneId) {
+        ensureMonetagSdkLoaded(monetagZoneId).catch(() => {});
+      }
+    },
+    onUserRecord: (record) => {
+      rewardManager.syncFromServerRecord(record);
+    },
+    onPlaybackStatus: (status) => {
+      rewardManager.syncFromPlaybackStatus(status);
+    },
+    onRewardHistory: (events) => {
+      rewardManager.syncRewardHistory(events);
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : String(err || "Session check failed");
+      console.warn("NovaPlayer TMA session notice:", msg);
+      if (getTelegramInitData() && msg) {
+        showToast(msg, 3500);
+      }
+    },
+  });
+
+  syncUnlockDialogState();
   wireEvents();
   renderVideoList();
 }

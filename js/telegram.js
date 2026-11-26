@@ -13,6 +13,15 @@ export function isRunningInTelegram() {
   return Boolean(tg && tg.initData && tg.initData.length > 0);
 }
 
+/**
+ * Returns raw Telegram-signed initData string for server-side HMAC-SHA256 verification.
+ * Never parse or trust initDataUnsafe on the client as authoritative user identity.
+ */
+export function getTelegramInitData() {
+  const tg = getWebApp();
+  return tg && typeof tg.initData === "string" ? tg.initData : "";
+}
+
 function syncAppHeight() {
   const tg = getWebApp();
   const height =

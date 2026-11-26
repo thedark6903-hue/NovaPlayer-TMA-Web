@@ -1,0 +1,924 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import express from "express";
+
+import { verifyTelegramInitData, TelegramAuthError } from "../server/telegramAuth.mjs";
+import {
+  issueSessionToken,
+  verifySessionToken,
+  getSessionSecret,
+  assertSessionSecretConfigured,
+  SessionAuthError,
+} from "../server/sessionService.mjs";
+import { createRateLimiter } from "../server/rateLimiter.mjs";
+import {
+  REWARD_UNLOCK_DURATION_MS,
+  INITIAL_STARTER_PLAYBACK_MS,
+  verifyPostbackSecret,
+  extractTelegramIdFromEventId,
+  ensureVerifiedTelegramUser,
+  createPendingRewardSession,
+  processRewardAttempt,
+  getUserAccountAndHistory,
+  getUserPlaybackStatus,
+  RewardServiceError,
+} from "../server/rewardService.mjs";
+import { createTmaApiRouter } from "../server/app.mjs";
+import { createTmaNetlifyHandler, handler as netlifyEntryHandler } from "../netlify/functions/tma.mjs";
+import { resolveServiceAccountFromEnv, getCredentialMode } from "../server/firebaseAdmin.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function buildSignedInitData(userObj, botToken, authDateSeconds) {
+  const params = new URLSearchParams();
+  params.set("auth_date", String(authDateSeconds));
+  params.set("query_id", "AAHdF6IQAAAAAN0XohDhrOrc");
+  params.set("user", JSON.stringify(userObj));
+
+  const pairs = [];
+  for (const [k, v] of params.entries()) {
+    pairs.push([k, v]);
+  }
+  pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const dataCheckString = pairs.map(([k, v]) => `${k}=${v}`).join("\n");
+
+  const secretKey = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
+  const hash = crypto.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
+  params.set("hash", hash);
+  return params.toString();
+}
+
+/**
+ * Serialized transactional in-memory Firestore mock simulating Firestore atomic transactions.
+ */
+function createInMemoryFirestore() {
+  const store = new Map();
+  let txQueue = Promise.resolve();
+
+  function makeDocRef(docPath) {
+    return {
+      path: docPath,
+      collection(subName) {
+        return makeCollectionRef(`${docPath}/${subName}`);
+      },
+      async get() {
+        await Promise.resolve();
+        const val = store.get(docPath);
+        return {
+          exists: val !== undefined,
+          id: docPath.split("/").pop(),
+          data: () => (val === undefined ? undefined : structuredClone(val)),
+        };
+      },
+    };
+  }
+
+  function makeCollectionRef(colPath) {
+    return {
+      doc(id) {
+        return makeDocRef(`${colPath}/${id}`);
+      },
+      where(field, op, value) {
+        assert.equal(op, "==");
+        return {
+          limit(maxCount) {
+            return {
+              async get() {
+                await Promise.resolve();
+                const prefix = `${colPath}/`;
+                const docs = [];
+                for (const [k, v] of store.entries()) {
+                  if (k.startsWith(prefix) && !k.slice(prefix.length).includes("/")) {
+                    if (v && v[field] === value) {
+                      docs.push({
+                        id: k.slice(prefix.length),
+                        data: () => structuredClone(v),
+                      });
+                    }
+                  }
+                }
+                return { docs: docs.slice(0, maxCount) };
+              },
+            };
+          },
+        };
+      },
+    };
+  }
+
+  return {
+    _store: store,
+    collection(colName) {
+      return makeCollectionRef(colName);
+    },
+    runTransaction(fn) {
+      const run = txQueue.then(async () => {
+        const staged = new Map();
+        const tx = {
+          async get(ref) {
+            await Promise.resolve();
+            if (staged.has(ref.path)) {
+              const val = staged.get(ref.path);
+              return {
+                exists: val !== undefined,
+                id: ref.path.split("/").pop(),
+                data: () => structuredClone(val),
+              };
+            }
+            return ref.get();
+          },
+          set(ref, data, opts = {}) {
+            const prev = staged.has(ref.path) ? staged.get(ref.path) : store.get(ref.path);
+            if (opts.merge && prev) {
+              staged.set(ref.path, { ...structuredClone(prev), ...structuredClone(data) });
+            } else {
+              staged.set(ref.path, structuredClone(data));
+            }
+          },
+          update(ref, partial) {
+            const prev = staged.has(ref.path) ? staged.get(ref.path) : store.get(ref.path);
+            if (!prev) throw new Error(`Document not found: ${ref.path}`);
+            staged.set(ref.path, { ...structuredClone(prev), ...structuredClone(partial) });
+          },
+        };
+        const result = await fn(tx);
+        for (const [k, v] of staged.entries()) {
+          store.set(k, v);
+        }
+        return result;
+      });
+      txQueue = run.catch(() => {});
+      return run;
+    },
+  };
+}
+
+async function startTestServer(db, { nowFn } = {}) {
+  const app = express();
+  app.set("trust proxy", 1);
+  app.use(
+    "/api/tma",
+    createTmaApiRouter({
+      getAdmin: () => ({
+        db,
+        projectId: "novaplayer-17026",
+        firestoreDatabaseId: "ai-studio-novaplayerandroi-0bb67106-fee6-4dcd-abf1-e0fba83d0be8",
+      }),
+      nowFn,
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+test("Telegram initData HMAC-SHA256 verification accepts valid payload and rejects tampering/expiry", () => {
+  const botToken = "123456:TEST_BOT_TOKEN_FOR_UNIT_TESTS";
+  const nowSec = 1_764_000_000;
+  const validInitData = buildSignedInitData(
+    { id: 987654321, first_name: "Alice", last_name: "Nova", username: "alicenova" },
+    botToken,
+    nowSec - 60
+  );
+
+  const verified = verifyTelegramInitData(validInitData, botToken, { nowSeconds: nowSec });
+  assert.equal(verified.telegramId, "987654321");
+  assert.equal(verified.telegramUsername, "alicenova");
+  assert.equal(verified.displayName, "Alice Nova");
+  assert.equal(verified.authDate, nowSec - 60);
+
+  const tampered = validInitData.replace("987654321", "111111111");
+  assert.throws(
+    () => verifyTelegramInitData(tampered, botToken, { nowSeconds: nowSec }),
+    TelegramAuthError
+  );
+
+  const expiredInitData = buildSignedInitData(
+    { id: 987654321, first_name: "Alice" },
+    botToken,
+    nowSec - 4000
+  );
+  assert.throws(
+    () => verifyTelegramInitData(expiredInitData, botToken, { nowSeconds: nowSec }),
+    TelegramAuthError
+  );
+
+  assert.throws(
+    () => verifyTelegramInitData(validInitData, "", { nowSeconds: nowSec }),
+    TelegramAuthError
+  );
+});
+
+test("Stateless 15-minute Bearer session tokens verify, reject tampering, and expire after 15 minutes", () => {
+  const secret = "test_session_secret_at_least_32_bytes_long";
+  const nowMs = 1_764_000_000_000;
+
+  const issued = issueSessionToken(
+    { telegramId: "987654321", telegramUsername: "alicenova" },
+    { secret, nowMs }
+  );
+  assert.equal(issued.ttlMs, 15 * 60 * 1000);
+
+  const verified = verifySessionToken(issued.token, { secret, nowMs: nowMs + 30_000 });
+  assert.equal(verified.telegramId, "987654321");
+  assert.equal(verified.telegramUsername, "alicenova");
+
+  const parts = issued.token.split(".");
+  const tamperedToken = `${parts[0]}.${parts[1]}x.${parts[2]}`;
+  assert.throws(
+    () => verifySessionToken(tamperedToken, { secret, nowMs: nowMs + 30_000 }),
+    SessionAuthError
+  );
+
+  assert.throws(
+    () => verifySessionToken(issued.token, { secret, nowMs: nowMs + 15 * 60 * 1000 + 1000 }),
+    SessionAuthError
+  );
+});
+
+test("Per-instance rate limiter enforces maxRequests and returns HTTP 429 with Retry-After", () => {
+  let fakeNow = 1_764_000_000_000;
+  const limiter = createRateLimiter({ windowMs: 60_000, maxRequests: 2, nowFn: () => fakeNow });
+  const headers = {};
+  let statusCode = 200;
+  let body = null;
+  let nextCount = 0;
+
+  const req = { ip: "203.0.113.10" };
+  const res = {
+    setHeader: (k, v) => {
+      headers[k] = v;
+    },
+    status: (code) => {
+      statusCode = code;
+      return {
+        json: (payload) => {
+          body = payload;
+        },
+      };
+    },
+  };
+
+  limiter(req, res, () => { nextCount += 1; });
+  limiter(req, res, () => { nextCount += 1; });
+  limiter(req, res, () => { nextCount += 1; });
+
+  assert.equal(nextCount, 2);
+  assert.equal(statusCode, 429);
+  assert.equal(body.ok, false);
+  assert.ok(Number(headers["Retry-After"]) >= 1);
+
+  fakeNow += 61_000;
+  limiter(req, res, () => { nextCount += 1; });
+  assert.equal(nextCount, 3);
+});
+
+test("Monetag S2S postback endpoint verifies secret, valued status, zone_id, and handles retries idempotently", async () => {
+  const db = createInMemoryFirestore();
+  const prevBot = process.env.TELEGRAM_BOT_TOKEN;
+  const prevSecret = process.env.SESSION_SECRET;
+  const prevMonetagSecret = process.env.MONETAG_POSTBACK_SECRET;
+  const prevZoneId = process.env.MONETAG_ZONE_ID;
+
+  const botToken = "111222:TEST_MONETAG_BOT";
+  const sessionSecret = "monetag_test_session_secret_32bytes";
+  const monetagSecret = "monetag_s2s_postback_secret_987654";
+  const zoneId = "9876543";
+  const fakeNowMs = 1_764_000_000_000;
+
+  process.env.TELEGRAM_BOT_TOKEN = botToken;
+  process.env.SESSION_SECRET = sessionSecret;
+  process.env.MONETAG_POSTBACK_SECRET = monetagSecret;
+  process.env.MONETAG_ZONE_ID = zoneId;
+
+  const server = await startTestServer(db, { nowFn: () => fakeNowMs });
+
+  try {
+    const initData = buildSignedInitData(
+      { id: 33445566, first_name: "MonetagUser", username: "muser" },
+      botToken,
+      Math.floor(fakeNowMs / 1000) - 5
+    );
+
+    const authRes = await fetch(`${server.baseUrl}/api/tma/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initData }),
+    });
+    assert.equal(authRes.status, 200);
+    const authBody = await authRes.json();
+    assert.equal(authBody.monetagZoneId, zoneId);
+    const token = authBody.sessionToken;
+
+    // 1. Create pending Monetag session -> ymid embeds telegramId
+    const sessRes = await fetch(`${server.baseUrl}/api/tma/ad-session`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ provider: "monetag" }),
+    });
+    assert.equal(sessRes.status, 201);
+    const { session } = await sessRes.json();
+    assert.equal(extractTelegramIdFromEventId(session.eventId), "33445566");
+
+    // 2. Wrong postback secret rejected with 403
+    const badSecretRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=wrong&ymid=${encodeURIComponent(session.eventId)}&zone_id=${zoneId}&reward_event_type=valued&telegram_id=33445566`
+    );
+    assert.equal(badSecretRes.status, 403);
+
+    // 3. Wrong zone_id rejected with 400
+    const badZoneRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(session.eventId)}&zone_id=0000000&reward_event_type=valued&telegram_id=33445566`
+    );
+    assert.equal(badZoneRes.status, 400);
+
+    // 4. Non-valued Monetag postback returns 200 without crediting
+    const nonValuedSessRes = await fetch(`${server.baseUrl}/api/tma/ad-session`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ provider: "monetag" }),
+    });
+    const { session: nonValuedSess } = await nonValuedSessRes.json();
+    const nonValuedRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(nonValuedSess.eventId)}&zone_id=${zoneId}&reward_event_type=non_valued&telegram_id=33445566`
+    );
+    assert.equal(nonValuedRes.status, 200);
+    const nonValuedBody = await nonValuedRes.json();
+    assert.equal(nonValuedBody.credited, false);
+
+    // 5. Valid valued Monetag postback grants +10m once, and concurrent retries stay idempotent (200)
+    const postbackUrl = `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(session.eventId)}&zone_id=${zoneId}&event_type=impression&reward_event_type=valued&telegram_id=33445566`;
+    const [r1, r2, r3] = await Promise.all([
+      fetch(postbackUrl),
+      fetch(postbackUrl),
+      fetch(postbackUrl),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r3.status, 200);
+    const bodies = await Promise.all([r1.json(), r2.json(), r3.json()]);
+    assert.equal(bodies.filter((b) => b.credited === true).length, 1);
+    assert.equal(bodies.filter((b) => b.duplicate === true).length, 2);
+
+    // 6. Verify updated playback status via authenticated endpoint
+    const statusRes = await fetch(`${server.baseUrl}/api/tma/playback-status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(statusRes.status, 200);
+    const { playbackStatus } = await statusRes.json();
+    assert.equal(playbackStatus.rewardedAdCount, 1);
+    assert.equal(
+      playbackStatus.rewardDeadlineMs,
+      fakeNowMs + INITIAL_STARTER_PLAYBACK_MS + REWARD_UNLOCK_DURATION_MS
+    );
+
+    // 7. Unknown ymid returns 404 (never creates fake reward sessions)
+    const unknownYmidRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=ad_33445566_nonexistent&zone_id=${zoneId}&reward_event_type=valued&telegram_id=33445566`
+    );
+    assert.equal(unknownYmidRes.status, 404);
+
+    assert.equal(verifyPostbackSecret(monetagSecret, monetagSecret), true);
+    assert.equal(verifyPostbackSecret("bad", monetagSecret), false);
+  } finally {
+    await server.close().catch(() => {});
+    if (prevBot !== undefined) process.env.TELEGRAM_BOT_TOKEN = prevBot;
+    else delete process.env.TELEGRAM_BOT_TOKEN;
+    if (prevSecret !== undefined) process.env.SESSION_SECRET = prevSecret;
+    else delete process.env.SESSION_SECRET;
+    if (prevMonetagSecret !== undefined) process.env.MONETAG_POSTBACK_SECRET = prevMonetagSecret;
+    else delete process.env.MONETAG_POSTBACK_SECRET;
+    if (prevZoneId !== undefined) process.env.MONETAG_ZONE_ID = prevZoneId;
+    else delete process.env.MONETAG_ZONE_ID;
+  }
+});
+
+test("telegramUsers/{telegramId} records persist across re-authentication and block stale authDate replay", async () => {
+  const db = createInMemoryFirestore();
+  const t0 = 1_764_000_000_000;
+  const auth0 = Math.floor(t0 / 1000);
+
+  const created = await ensureVerifiedTelegramUser(
+    db,
+    {
+      telegramId: "5550001",
+      telegramUsername: "old_user",
+      displayName: "Old Name",
+      authDate: auth0,
+    },
+    { nowMs: t0 }
+  );
+
+  assert.equal(created.telegramId, "5550001");
+  assert.equal(created.telegramUsername, "old_user");
+  assert.equal(created.accountStatus, "active");
+  assert.equal(created.rewardedAdCount, 0);
+  assert.equal(created.unlockedPlaybackMs, INITIAL_STARTER_PLAYBACK_MS);
+  assert.equal(created.rewardDeadlineMs, t0 + INITIAL_STARTER_PLAYBACK_MS);
+  assert.equal(created.createdAt, t0);
+  assert.ok(db._store.has("telegramUsers/5550001"));
+
+  const t1 = t0 + 120_000;
+  const auth1 = Math.floor(t1 / 1000);
+  const reopened = await ensureVerifiedTelegramUser(
+    db,
+    {
+      telegramId: "5550001",
+      telegramUsername: "new_user",
+      displayName: "New Name",
+      authDate: auth1,
+    },
+    { nowMs: t1 }
+  );
+
+  assert.equal(reopened.createdAt, t0);
+  assert.equal(reopened.telegramUsername, "new_user");
+  assert.equal(reopened.rewardedAdCount, 0);
+  assert.equal(reopened.rewardDeadlineMs, t0 + INITIAL_STARTER_PLAYBACK_MS);
+  assert.equal(reopened.unlockedPlaybackMs, INITIAL_STARTER_PLAYBACK_MS - 120_000);
+
+  await assert.rejects(
+    () =>
+      ensureVerifiedTelegramUser(
+        db,
+        {
+          telegramId: "5550001",
+          telegramUsername: "new_user",
+          displayName: "New Name",
+          authDate: auth0,
+        },
+        { nowMs: t1 + 5000 }
+      ),
+    RewardServiceError
+  );
+});
+
+test("Deferred Monetag: /health returns 200 (monetagConfigured: false), core profile/history endpoints work, and ad endpoints gracefully return 503", async () => {
+  const db = createInMemoryFirestore();
+  const prevBot = process.env.TELEGRAM_BOT_TOKEN;
+  const prevSecret = process.env.SESSION_SECRET;
+  const prevMonetagSecret = process.env.MONETAG_POSTBACK_SECRET;
+  const prevZoneId = process.env.MONETAG_ZONE_ID;
+
+  const botToken = "222333:TEST_CORE_BOT";
+  const sessionSecret = "core_test_session_secret_32bytes";
+  const fakeNowMs = 1_764_000_000_000;
+
+  process.env.TELEGRAM_BOT_TOKEN = botToken;
+  process.env.SESSION_SECRET = sessionSecret;
+  delete process.env.MONETAG_POSTBACK_SECRET;
+  delete process.env.MONETAG_ZONE_ID;
+
+  const server = await startTestServer(db, { nowFn: () => fakeNowMs });
+
+  try {
+    const healthRes = await fetch(`${server.baseUrl}/api/tma/health`);
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.ok, true);
+    assert.equal(health.monetagConfigured, false);
+    assert.equal(health.monetagZoneId, null);
+    assert.equal("rewardWebhookConfigured" in health, false);
+
+    // Protected routes require Bearer token
+    for (const [method, endpoint] of [
+      ["GET", "/api/tma/profile"],
+      ["GET", "/api/tma/me"],
+      ["GET", "/api/tma/reward-history"],
+      ["GET", "/api/tma/playback-status"],
+      ["POST", "/api/tma/ad-session"],
+      ["POST", "/api/tma/reward"],
+      ["POST", "/api/tma/logout"],
+    ]) {
+      const unauthRes = await fetch(`${server.baseUrl}${endpoint}`, { method });
+      assert.equal(unauthRes.status, 401);
+    }
+
+    // Authenticate Telegram user without Monetag configured
+    const initData = buildSignedInitData(
+      { id: 99887766, first_name: "CoreUser", username: "coreuser" },
+      botToken,
+      Math.floor(fakeNowMs / 1000) - 5
+    );
+    const authRes = await fetch(`${server.baseUrl}/api/tma/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initData }),
+    });
+    assert.equal(authRes.status, 200);
+    const authBody = await authRes.json();
+    assert.equal(authBody.monetagZoneId, null);
+    assert.equal(authBody.userRecord.telegramId, "99887766");
+    const token = authBody.sessionToken;
+
+    // Profile and reward-history endpoints work cleanly
+    const profileRes = await fetch(`${server.baseUrl}/api/tma/profile`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(profileRes.status, 200);
+    const profileBody = await profileRes.json();
+    assert.equal(profileBody.user.telegramId, "99887766");
+    assert.equal(profileBody.playbackStatus.unlockedPlaybackMs, INITIAL_STARTER_PLAYBACK_MS);
+
+    const historyRes = await fetch(`${server.baseUrl}/api/tma/reward-history`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(historyRes.status, 200);
+    const historyBody = await historyRes.json();
+    assert.ok(Array.isArray(historyBody.rewardHistory));
+
+    // Deferred ad-session & postback return 503 instead of crashing or simulating rewards
+    const adSessionRes = await fetch(`${server.baseUrl}/api/tma/ad-session`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ provider: "monetag" }),
+    });
+    assert.equal(adSessionRes.status, 503);
+
+    const postbackRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=test&ymid=ad_99887766_abc&reward_event_type=valued`
+    );
+    assert.equal(postbackRes.status, 503);
+
+    // Client-submitted "completed" reward claims are unconditionally rejected with 403
+    const fakeCompleteRes = await fetch(`${server.baseUrl}/api/tma/reward`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ eventId: "ad_99887766_fake", status: "completed" }),
+    });
+    assert.equal(fakeCompleteRes.status, 403);
+  } finally {
+    await server.close().catch(() => {});
+    if (prevBot !== undefined) process.env.TELEGRAM_BOT_TOKEN = prevBot;
+    else delete process.env.TELEGRAM_BOT_TOKEN;
+    if (prevSecret !== undefined) process.env.SESSION_SECRET = prevSecret;
+    else delete process.env.SESSION_SECRET;
+    if (prevMonetagSecret !== undefined) process.env.MONETAG_POSTBACK_SECRET = prevMonetagSecret;
+    else delete process.env.MONETAG_POSTBACK_SECRET;
+    if (prevZoneId !== undefined) process.env.MONETAG_ZONE_ID = prevZoneId;
+    else delete process.env.MONETAG_ZONE_ID;
+  }
+});
+
+test("Reward system: completed ad unlocks +10m, blocks concurrent duplicates, rejects unverified/incomplete ads", async () => {
+  const db = createInMemoryFirestore();
+  const t0 = 1_764_000_000_000;
+  const telegramId = "7770001";
+
+  await ensureVerifiedTelegramUser(
+    db,
+    {
+      telegramId,
+      telegramUsername: "tester",
+      displayName: "Tester",
+      authDate: Math.floor(t0 / 1000),
+    },
+    { nowMs: t0 }
+  );
+
+  const sessionUnverified = await createPendingRewardSession(db, { telegramId, nowMs: t0 });
+  await assert.rejects(
+    () =>
+      processRewardAttempt(db, {
+        telegramId,
+        eventId: sessionUnverified.eventId,
+        status: "completed",
+        verifiedByServer: false,
+        nowMs: t0 + 5000,
+      }),
+    RewardServiceError
+  );
+
+  const closedSession = await createPendingRewardSession(db, { telegramId, nowMs: t0 + 6000 });
+  const closedRes = await processRewardAttempt(db, {
+    telegramId,
+    eventId: closedSession.eventId,
+    status: "closed",
+    verifiedByServer: false,
+    nowMs: t0 + 8000,
+  });
+  assert.equal(closedRes.credited, false);
+  assert.equal(closedRes.user.rewardedAdCount, 0);
+  assert.equal(closedRes.user.rewardDeadlineMs, t0 + INITIAL_STARTER_PLAYBACK_MS);
+
+  await assert.rejects(
+    () =>
+      processRewardAttempt(db, {
+        telegramId,
+        eventId: closedSession.eventId,
+        status: "completed",
+        verifiedByServer: true,
+        nowMs: t0 + 9000,
+      }),
+    RewardServiceError
+  );
+
+  const validSession = await createPendingRewardSession(db, { telegramId, nowMs: t0 + 10_000 });
+
+  const rewardTime = t0 + 20_000;
+  const concurrentGrants = await Promise.all(
+    Array.from({ length: 5 }, (_, idx) =>
+      processRewardAttempt(db, {
+        telegramId,
+        eventId: validSession.eventId,
+        status: "completed",
+        verifiedByServer: true,
+        nowMs: rewardTime + idx,
+      })
+    )
+  );
+
+  assert.equal(concurrentGrants.filter((r) => r.credited === true).length, 1);
+  assert.equal(concurrentGrants.filter((r) => r.duplicate === true).length, 4);
+
+  const account = await getUserAccountAndHistory(db, telegramId, { nowMs: rewardTime + 2000 });
+  assert.equal(account.user.rewardedAdCount, 1);
+  assert.equal(
+    account.user.rewardDeadlineMs,
+    t0 + INITIAL_STARTER_PLAYBACK_MS + REWARD_UNLOCK_DURATION_MS
+  );
+  assert.ok(account.rewardHistory.length >= 2);
+
+  const playback = await getUserPlaybackStatus(db, telegramId, { nowMs: rewardTime + 2000 });
+  assert.equal(playback.isExpired, false);
+  assert.equal(playback.rewardedAdCount, 1);
+});
+
+test("Firestore security rules deny ALL direct client reads and writes", () => {
+  const rulesPath = path.resolve(__dirname, "../../firestore.rules");
+  const rules = fs.readFileSync(rulesPath, "utf8");
+
+  assert.match(rules, /match \/{document=\*\*} \{\s*allow read, write: if false;/);
+  assert.match(rules, /match \/telegramUsers\/\{telegramId\}/);
+  assert.match(rules, /match \/rewardHistory\/\{eventId\}/);
+  assert.doesNotMatch(rules, /allow\s+(read|get|list|write|create|update|delete)\s*:\s*if\s+(?!false\b)/);
+});
+
+test("Frontend js/ files contain zero Firebase SDK imports or server secrets", () => {
+  const jsDir = path.resolve(__dirname, "../js");
+  const files = fs.readdirSync(jsDir);
+  assert.ok(!files.includes("firebaseClient.js"));
+  assert.ok(!files.includes("firebaseConfig.js"));
+
+  for (const file of files) {
+    const content = fs.readFileSync(path.join(jsDir, file), "utf8");
+    assert.doesNotMatch(content, /gstatic\.com\/firebasejs/);
+    assert.doesNotMatch(content, /firebase-firestore/);
+    assert.doesNotMatch(content, /signInWithCustomToken/);
+    assert.doesNotMatch(
+      content,
+      /MONETAG_POSTBACK_SECRET|TELEGRAM_BOT_TOKEN|SESSION_SECRET|FIREBASE_SERVICE_ACCOUNT_JSON|FIREBASE_PRIVATE_KEY/
+    );
+  }
+});
+
+test("Server and Netlify handler refuse to run without fallback when SESSION_SECRET is missing", async () => {
+  const prevSecret = process.env.SESSION_SECRET;
+  try {
+    delete process.env.SESSION_SECRET;
+    assert.throws(() => getSessionSecret(), SessionAuthError);
+    assert.throws(() => assertSessionSecretConfigured(), SessionAuthError);
+    assert.throws(
+      () => issueSessionToken({ telegramId: "123456", telegramUsername: "tester" }),
+      SessionAuthError
+    );
+    await assert.rejects(
+      () =>
+        netlifyEntryHandler(
+          {
+            httpMethod: "GET",
+            path: "/api/tma/health",
+            headers: {},
+            queryStringParameters: {},
+          },
+          {}
+        ),
+      SessionAuthError
+    );
+  } finally {
+    if (prevSecret !== undefined) {
+      process.env.SESSION_SECRET = prevSecret;
+    } else {
+      delete process.env.SESSION_SECRET;
+    }
+  }
+
+  const serverEntry = path.resolve(__dirname, "../server.mjs");
+  const result = spawnSync(process.execPath, [serverEntry], {
+    env: { ...process.env, NODE_ENV: "production", SESSION_SECRET: "" },
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /SESSION_SECRET/);
+});
+
+test("Netlify Functions handler preserves all /api/tma/* and /.netlify/functions/tma/* routes", async () => {
+  const db = createInMemoryFirestore();
+  const prevBot = process.env.TELEGRAM_BOT_TOKEN;
+  const prevSecret = process.env.SESSION_SECRET;
+  const prevMonetagSecret = process.env.MONETAG_POSTBACK_SECRET;
+  const prevZoneId = process.env.MONETAG_ZONE_ID;
+  const prevNetlify = process.env.NETLIFY;
+
+  const botToken = "333444:TEST_NETLIFY_BOT";
+  const sessionSecret = "netlify_test_session_secret_32bytes";
+  const monetagSecret = "netlify_monetag_postback_secret";
+  const zoneId = "7654321";
+  const fakeNowMs = 1_764_000_000_000;
+
+  process.env.TELEGRAM_BOT_TOKEN = botToken;
+  process.env.SESSION_SECRET = sessionSecret;
+  process.env.NETLIFY = "true";
+  delete process.env.MONETAG_POSTBACK_SECRET;
+  delete process.env.MONETAG_ZONE_ID;
+
+  const netlifyHandler = createTmaNetlifyHandler({
+    getAdmin: () => ({
+      db,
+      projectId: "novaplayer-17026",
+      firestoreDatabaseId: "ai-studio-novaplayerandroi-0bb67106-fee6-4dcd-abf1-e0fba83d0be8",
+    }),
+    nowFn: () => fakeNowMs,
+  });
+
+  async function invoke(method, reqPath, { headers = {}, query = {}, body = undefined, base64 = false } = {}) {
+    const rawBody = body === undefined ? null : JSON.stringify(body);
+    const response = await netlifyHandler(
+      {
+        httpMethod: method,
+        path: reqPath,
+        headers: {
+          "x-nf-client-connection-ip": "198.51.100.42",
+          ...(rawBody !== null ? { "content-type": "application/json" } : {}),
+          ...headers,
+        },
+        queryStringParameters: query,
+        body: rawBody === null ? null : base64 ? Buffer.from(rawBody).toString("base64") : rawBody,
+        isBase64Encoded: base64,
+      },
+      {}
+    );
+    return {
+      statusCode: response.statusCode,
+      body: JSON.parse(response.body),
+    };
+  }
+
+  try {
+    // 1. Both Netlify path prefixes resolve /health
+    const healthViaApi = await invoke("GET", "/api/tma/health");
+    assert.equal(healthViaApi.statusCode, 200);
+    assert.equal(healthViaApi.body.runtime, "netlify_functions");
+    assert.equal(healthViaApi.body.monetagConfigured, false);
+
+    const healthViaFn = await invoke("GET", "/.netlify/functions/tma/health");
+    assert.equal(healthViaFn.statusCode, 200);
+    assert.equal(healthViaFn.body.ok, true);
+
+    // 2. Auth via base64-encoded Netlify Lambda body + Telegram HMAC verification
+    const initData = buildSignedInitData(
+      { id: 44556677, first_name: "NetlifyUser", username: "netlifyuser" },
+      botToken,
+      Math.floor(fakeNowMs / 1000) - 5
+    );
+    const authRes = await invoke("POST", "/api/tma/auth", {
+      body: { initData },
+      base64: true,
+    });
+    assert.equal(authRes.statusCode, 200);
+    assert.equal(authRes.body.userRecord.telegramId, "44556677");
+    const token = authRes.body.sessionToken;
+
+    // 3. Profile, /me, reward-history, playback-status through Netlify handler
+    const authHeader = { authorization: `Bearer ${token}` };
+    const profileRes = await invoke("GET", "/api/tma/profile", { headers: authHeader });
+    assert.equal(profileRes.statusCode, 200);
+    assert.equal(profileRes.body.user.telegramId, "44556677");
+
+    const meRes = await invoke("GET", "/.netlify/functions/tma/me", { headers: authHeader });
+    assert.equal(meRes.statusCode, 200);
+    assert.equal(meRes.body.user.telegramId, "44556677");
+
+    const historyRes = await invoke("GET", "/api/tma/reward-history", { headers: authHeader });
+    assert.equal(historyRes.statusCode, 200);
+
+    const playbackRes = await invoke("GET", "/api/tma/playback-status", { headers: authHeader });
+    assert.equal(playbackRes.statusCode, 200);
+
+    // 4. Deferred Monetag returns 503 via Netlify function
+    const deferredSess = await invoke("POST", "/api/tma/ad-session", {
+      headers: authHeader,
+      body: { provider: "monetag" },
+    });
+    assert.equal(deferredSess.statusCode, 503);
+
+    // 5. Configured Monetag S2S reward grant + client completed rejection + logout + 404
+    process.env.MONETAG_ZONE_ID = zoneId;
+    process.env.MONETAG_POSTBACK_SECRET = monetagSecret;
+
+    const adSessRes = await invoke("POST", "/api/tma/ad-session", {
+      headers: authHeader,
+      body: { provider: "monetag" },
+    });
+    assert.equal(adSessRes.statusCode, 201);
+    const ymid = adSessRes.body.session.eventId;
+
+    const postbackRes = await invoke("GET", "/api/tma/monetag/postback", {
+      query: {
+        secret: monetagSecret,
+        ymid,
+        zone_id: zoneId,
+        reward_event_type: "valued",
+        telegram_id: "44556677",
+      },
+    });
+    assert.equal(postbackRes.statusCode, 200);
+    assert.equal(postbackRes.body.credited, true);
+
+    const fakeReward = await invoke("POST", "/api/tma/reward", {
+      headers: authHeader,
+      body: { eventId: "ad_44556677_spoof", status: "completed" },
+    });
+    assert.equal(fakeReward.statusCode, 403);
+
+    const logoutRes = await invoke("POST", "/api/tma/logout", { headers: authHeader });
+    assert.equal(logoutRes.statusCode, 200);
+
+    const notFoundRes = await invoke("GET", "/api/tma/unknown-route");
+    assert.equal(notFoundRes.statusCode, 404);
+  } finally {
+    if (prevBot !== undefined) process.env.TELEGRAM_BOT_TOKEN = prevBot;
+    else delete process.env.TELEGRAM_BOT_TOKEN;
+    if (prevSecret !== undefined) process.env.SESSION_SECRET = prevSecret;
+    else delete process.env.SESSION_SECRET;
+    if (prevMonetagSecret !== undefined) process.env.MONETAG_POSTBACK_SECRET = prevMonetagSecret;
+    else delete process.env.MONETAG_POSTBACK_SECRET;
+    if (prevZoneId !== undefined) process.env.MONETAG_ZONE_ID = prevZoneId;
+    else delete process.env.MONETAG_ZONE_ID;
+    if (prevNetlify !== undefined) process.env.NETLIFY = prevNetlify;
+    else delete process.env.NETLIFY;
+  }
+});
+
+test("Firebase env credential resolver validates service account JSON and mismatches safely", () => {
+  const prevJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const prevEmail = process.env.FIREBASE_CLIENT_EMAIL;
+  const prevKey = process.env.FIREBASE_PRIVATE_KEY;
+
+  try {
+    delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    delete process.env.FIREBASE_CLIENT_EMAIL;
+    delete process.env.FIREBASE_PRIVATE_KEY;
+    assert.equal(getCredentialMode(), "application_default_credentials");
+    assert.equal(resolveServiceAccountFromEnv("novaplayer-17026"), null);
+
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = "{not-valid-json";
+    assert.equal(getCredentialMode(), "service_account_env");
+    assert.throws(
+      () => resolveServiceAccountFromEnv("novaplayer-17026"),
+      /Invalid FIREBASE_SERVICE_ACCOUNT_JSON/
+    );
+
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+      project_id: "wrong-project-id",
+      client_email: "sa@wrong-project-id.iam.gserviceaccount.com",
+      private_key: "-----BEGIN PRIVATE KEY-----\\nMOCK\\n-----END PRIVATE KEY-----\\n",
+    });
+    assert.throws(
+      () => resolveServiceAccountFromEnv("novaplayer-17026"),
+      /does not match configured project/
+    );
+  } finally {
+    if (prevJson !== undefined) process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevJson;
+    else delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    if (prevEmail !== undefined) process.env.FIREBASE_CLIENT_EMAIL = prevEmail;
+    else delete process.env.FIREBASE_CLIENT_EMAIL;
+    if (prevKey !== undefined) process.env.FIREBASE_PRIVATE_KEY = prevKey;
+    else delete process.env.FIREBASE_PRIVATE_KEY;
+  }
+});
+

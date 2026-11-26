@@ -628,6 +628,11 @@ body {
   opacity: 0.85;
 }
 
+.dialog-accent-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .toast {
   position: fixed;
   left: 50%;

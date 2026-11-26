@@ -1,36 +1,32 @@
-# NovaPlayer-TMA-Web (v1)
+# NovaPlayer Telegram Mini App (`NovaPlayer-TMA-Web`)
 
-Standalone Telegram Mini App web implementation of **NovaPlayer** using vanilla HTML, CSS, and JavaScript.
+Free-tier MVP Telegram Mini App dedicated exclusively to Firebase project **`novaplayer-17026`** and Firestore database **`ai-studio-novaplayerandroi-0bb67106-fee6-4dcd-abf1-e0fba83d0be8`**.
 
-## Included Features (v1)
-- NovaPlayer dark theme (`#121212` background, `#1E1E1E` surface, `#29B6F6` accent blue)
-- Official Telegram Mini App SDK integration (`telegram-web-app.js`: `ready()`, `expand()`, theme sync, `BackButton`, viewport height sync) with safe browser fallback
-- User-initiated video file picker (`<input type="file" accept="video/*" multiple>`)
-- Inline HTML5 `<video>` playback with play/pause, `-10s` / `+10s` seeking, double-tap seek, timeline scrubber, aspect-ratio cycling, controls lock, and fullscreen toggle
-- Playback timer badge (`Count: N` & `MM:SS (+10m)`) and 10-minute (`600,000 ms`) unlocked playback countdown persisted in `localStorage`
-- `"Playback Time Expired"` modal that pauses video when remaining unlocked time hits `00:00` while preserving playback position
+## Architecture Summary (Zero-Cost Stack)
+- **Frontend**: Static HTML/CSS/JS hosted on **Netlify Free** (`NovaPlayer-TMA-Web`).
+- **Backend**: **Netlify Serverless Functions** (`NovaPlayer-TMA-Web/netlify/functions/tma.mjs`) wrapping the Express API router at `/api/tma/*` via `serverless-http`.
+- **Database**: **Firebase Spark** (within single-database free quota) accessed exclusively server-side via `firebase-admin`. Direct client Firestore reads/writes are blocked in `firestore.rules`.
+- **Authentication & Sessions**:
+  - `POST /api/tma/auth` validates Telegram `initData` via HMAC-SHA256 (`TELEGRAM_BOT_TOKEN`), enforces `auth_date` freshness (1h) + `lastAuthDate` rollback guard, and issues a stateless 15-minute HMAC-SHA256 Bearer session token (`SESSION_SECRET` required).
+  - Frontend (`js/apiClient.js`) stores the Bearer token strictly in JS memory (never `localStorage` or `sessionStorage`). On logout (`POST /api/tma/logout`), the frontend clears its in-memory session; an already issued token remains valid until its 15-minute expiry.
+- **Monetag Rewarded Ad Verification (Deferred Until Live App Registration)**:
+  - `MONETAG_ZONE_ID` and `MONETAG_POSTBACK_SECRET` are optional. Until configured, `/api/tma/health` returns `200` (`monetagConfigured: false`) and rewarded ads are gracefully disabled.
+  - Once configured, rewards (+10 minutes) are granted **only** when Monetag's server calls `GET /api/tma/monetag/postback` with matching `MONETAG_POSTBACK_SECRET` and `reward_event_type=valued`.
 
-## How to Run & Preview Locally
+## Netlify Deployment Setup (Free Tier)
+1. **Base directory**: `NovaPlayer-TMA-Web`
+2. **Publish directory**: `.`
+3. **Functions directory**: `netlify/functions` (configured in `netlify.toml`)
+4. **Required Netlify Server Environment Variables** (mark as Secret / Functions-only):
+   - `TELEGRAM_BOT_TOKEN`
+   - `SESSION_SECRET`
+   - `FIREBASE_SERVICE_ACCOUNT_JSON` (minimum-permission `roles/datastore.user` service account JSON when deploying outside Google Cloud)
+5. **Optional / Deferred Netlify Environment Variables** (after Monetag registration):
+   - `MONETAG_ZONE_ID`
+   - `MONETAG_POSTBACK_SECRET`
 
-From inside `NovaPlayer-TMA-Web`:
-
-```bash
-cd NovaPlayer-TMA-Web
-python3 -m http.server 4173
+## Monetag SSP Postback URL (Deferred Until Ad Setup)
+Configure in Monetag SSP Zone Settings once deployed:
+```text
+https://<YOUR_NETLIFY_SITE>/api/tma/monetag/postback?secret=<MONETAG_POSTBACK_SECRET>&ymid={ymid}&zone_id={zone_id}&event_type={event_type}&reward_event_type={reward_event_type}&telegram_id={telegram_id}
 ```
-
-Or using Node/npx:
-
-```bash
-cd NovaPlayer-TMA-Web
-npx serve -l 4173 .
-```
-
-Then open `http://localhost:4173` in a browser (use mobile device emulation or your phone on the same network) to test choosing local video files, playback, and the 10-minute timer UI.
-
-## Previewing Inside Telegram
-
-Telegram Mini Apps require an **HTTPS** URL to launch inside Telegram:
-1. Deploy `NovaPlayer-TMA-Web` to a static HTTPS host (or expose port `4173` temporarily with an HTTPS tunnel).
-2. Configure the HTTPS URL as your Mini App URL in `@BotFather`.
-3. Open and test the Mini App inside Telegram on Android/iOS before treating it as ready for Telegram release.

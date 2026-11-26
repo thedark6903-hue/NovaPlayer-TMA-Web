@@ -1,25 +1,30 @@
 /**
  * Rewarded Playback & Unlock Countdown Manager
- * Ported from NovaPlayer Android AdManager.kt (ad-SDK-free TMA version).
  *
- * - Default initial unlocked time: 10 minutes (600,000 ms)
- * - Countdown ticks only during active video playback
- * - Persisted via localStorage matching Android SharedPreferences keys
- * - Advertising SDK is intentionally NOT integrated in v1
+ * - Authoritative user record (`rewardedAdCount`, `unlockedPlaybackMs`, `rewardDeadlineMs`,
+ *   `accountStatus`) and `rewardHistory` are synced from the trusted backend (`/api/tma/*`).
+ * - `localStorage` is used ONLY for temporary UI state when running unauthenticated outside Telegram
+ *   and is never used as an authoritative reward store or for storing session tokens.
  */
 
-export const REWARD_UNLOCK_DURATION_MS = 10 * 60 * 1000; // 600,000 ms
+export const REWARD_UNLOCK_DURATION_MS = 10 * 60 * 1000; // 600,000 ms (10 minutes)
 
-const STORAGE_KEY_AD_COUNT = "nova_player_video_ad_count";
-const STORAGE_KEY_UNLOCKED_MS = "nova_player_unlocked_playback_ms";
+const TEMP_UI_KEY_COUNT = "nova_player_temp_ui_count";
+const TEMP_UI_KEY_PLAYBACK_MS = "nova_player_temp_ui_playback_ms";
 
 const listeners = new Set();
 
 let adCount = 0;
 let unlockedPlaybackMs = REWARD_UNLOCK_DURATION_MS;
+let rewardDeadlineMs = null;
+let accountStatus = "active";
+let rewardHistory = [];
+let authoritativeSynced = false;
+let currentTelegramId = null;
+let providerZoneId = "";
 let initialized = false;
 
-function safeReadInt(key, fallback) {
+function readTempUiInt(key, fallback) {
   try {
     const raw = window.localStorage.getItem(key);
     if (raw === null) return fallback;
@@ -30,12 +35,23 @@ function safeReadInt(key, fallback) {
   }
 }
 
-function safeWriteInt(key, value) {
+function writeTempUiInt(key, value) {
   try {
     window.localStorage.setItem(key, String(Math.max(0, Math.floor(value))));
   } catch {
     // Ignore storage quota / privacy mode restrictions
   }
+}
+
+function computeEffectiveRemainingMs() {
+  if (authoritativeSynced && typeof rewardDeadlineMs === "number" && Number.isFinite(rewardDeadlineMs)) {
+    return Math.max(0, rewardDeadlineMs - Date.now());
+  }
+  let effective = Math.max(0, unlockedPlaybackMs);
+  if (typeof rewardDeadlineMs === "number" && Number.isFinite(rewardDeadlineMs) && rewardDeadlineMs > 0) {
+    effective = Math.min(effective, Math.max(0, rewardDeadlineMs - Date.now()));
+  }
+  return effective;
 }
 
 function notify() {
@@ -51,12 +67,8 @@ function notify() {
 
 export function init() {
   if (initialized) return getState();
-  adCount = safeReadInt(STORAGE_KEY_AD_COUNT, 0);
-  unlockedPlaybackMs = safeReadInt(STORAGE_KEY_UNLOCKED_MS, REWARD_UNLOCK_DURATION_MS);
-
-  // Ensure initial persisted values exist on first launch
-  safeWriteInt(STORAGE_KEY_AD_COUNT, adCount);
-  safeWriteInt(STORAGE_KEY_UNLOCKED_MS, unlockedPlaybackMs);
+  adCount = readTempUiInt(TEMP_UI_KEY_COUNT, 0);
+  unlockedPlaybackMs = readTempUiInt(TEMP_UI_KEY_PLAYBACK_MS, REWARD_UNLOCK_DURATION_MS);
 
   initialized = true;
   notify();
@@ -64,11 +76,18 @@ export function init() {
 }
 
 export function getState() {
+  const effectiveMs = computeEffectiveRemainingMs();
   return {
+    telegramId: currentTelegramId,
     adCount,
-    unlockedPlaybackMs,
-    formattedTime: formatRemainingTime(unlockedPlaybackMs),
-    isExpired: unlockedPlaybackMs <= 0,
+    unlockedPlaybackMs: effectiveMs,
+    rewardDeadlineMs,
+    accountStatus,
+    rewardHistory: rewardHistory.slice(),
+    authoritativeSynced,
+    source: authoritativeSynced ? "server" : "temporary_ui_state",
+    formattedTime: formatRemainingTime(effectiveMs),
+    isExpired: effectiveMs <= 0,
   };
 }
 
@@ -77,40 +96,111 @@ export function getAdCount() {
 }
 
 export function getUnlockedPlaybackMs() {
-  return unlockedPlaybackMs;
+  return computeEffectiveRemainingMs();
 }
 
-export function consumePlaybackTime(elapsedMs) {
-  if (elapsedMs <= 0 || unlockedPlaybackMs <= 0) {
-    return unlockedPlaybackMs <= 0;
+export function getRewardDeadlineMs() {
+  return rewardDeadlineMs;
+}
+
+export function getRewardHistory() {
+  return rewardHistory.slice();
+}
+
+export function setProviderZoneId(zoneId) {
+  providerZoneId =
+    typeof zoneId === "string" && /^[0-9]{4,16}$/.test(zoneId.trim()) ? zoneId.trim() : "";
+}
+
+export function getProviderZoneId() {
+  return providerZoneId;
+}
+
+export function isProviderConfigured() {
+  return Boolean(providerZoneId);
+}
+
+/**
+ * Syncs authoritative reward fields from the backend `/api/tma/auth` or `/api/tma/profile` user record.
+ */
+export function syncFromServerRecord(record) {
+  if (!record) {
+    authoritativeSynced = false;
+    currentTelegramId = null;
+    rewardDeadlineMs = null;
+    accountStatus = "active";
+    notify();
+    return;
   }
-  const updated = Math.max(0, unlockedPlaybackMs - elapsedMs);
-  unlockedPlaybackMs = updated;
-  safeWriteInt(STORAGE_KEY_UNLOCKED_MS, updated);
-  notify();
-  return updated <= 0;
-}
 
-export function addUnlockedPlaybackTime(durationMs = REWARD_UNLOCK_DURATION_MS) {
-  if (durationMs <= 0) return;
-  unlockedPlaybackMs = Math.max(0, unlockedPlaybackMs) + durationMs;
-  safeWriteInt(STORAGE_KEY_UNLOCKED_MS, unlockedPlaybackMs);
+  authoritativeSynced = true;
+  currentTelegramId = record.telegramId || null;
+  accountStatus = record.accountStatus || "active";
+
+  const serverCount =
+    typeof record.rewardedAdCount === "number" ? record.rewardedAdCount : record.count;
+  if (typeof serverCount === "number" && Number.isFinite(serverCount) && serverCount >= 0) {
+    adCount = serverCount;
+  }
+
+  if (
+    typeof record.unlockedPlaybackMs === "number" &&
+    Number.isFinite(record.unlockedPlaybackMs) &&
+    record.unlockedPlaybackMs >= 0
+  ) {
+    unlockedPlaybackMs = record.unlockedPlaybackMs;
+  }
+
+  if (typeof record.rewardDeadlineMs === "number" && Number.isFinite(record.rewardDeadlineMs)) {
+    rewardDeadlineMs = record.rewardDeadlineMs;
+  } else {
+    rewardDeadlineMs = null;
+  }
+
   notify();
 }
 
 /**
- * Future ad-provider completion hook.
- * Call ONLY when an actual ad provider confirms reward completion.
+ * Syncs authoritative playback status from `/api/tma/playback-status`.
  */
-export function grantRewardedUnlock(durationMs = REWARD_UNLOCK_DURATION_MS) {
-  adCount += 1;
-  safeWriteInt(STORAGE_KEY_AD_COUNT, adCount);
-  addUnlockedPlaybackTime(durationMs);
+export function syncFromPlaybackStatus(playbackStatus) {
+  if (!playbackStatus) return;
+  syncFromServerRecord(playbackStatus);
 }
 
-export function isProviderConfigured() {
-  // No advertising SDK is integrated in v1
-  return false;
+/**
+ * Syncs read-only reward history entries from `/api/tma/reward-history`.
+ */
+export function syncRewardHistory(events) {
+  rewardHistory = Array.isArray(events) ? events : [];
+  notify();
+}
+
+/**
+ * Updates UI countdown while video is actively playing.
+ * When synced to backend, server `rewardDeadlineMs` governs expiration across refreshes.
+ */
+export function consumePlaybackTime(elapsedMs) {
+  const effectiveBefore = computeEffectiveRemainingMs();
+  if (effectiveBefore <= 0) {
+    if (!authoritativeSynced) {
+      unlockedPlaybackMs = 0;
+      writeTempUiInt(TEMP_UI_KEY_PLAYBACK_MS, 0);
+    }
+    notify();
+    return true;
+  }
+  if (elapsedMs <= 0) {
+    return false;
+  }
+
+  if (!authoritativeSynced) {
+    const updated = Math.max(0, unlockedPlaybackMs - elapsedMs);
+    unlockedPlaybackMs = updated;
+    writeTempUiInt(TEMP_UI_KEY_PLAYBACK_MS, updated);
+  }
+  notify();
+  return computeEffectiveRemainingMs() <= 0;
 }
 
 export function formatRemainingTime(remainingMs) {

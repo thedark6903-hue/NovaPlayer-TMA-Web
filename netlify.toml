@@ -1,0 +1,74 @@
+# Netlify Free Hosting + Netlify Serverless Functions configuration for NovaPlayer Telegram Mini App
+# - If NovaPlayer-TMA-Web files are at the root of the GitHub repo (e.g. thedark6903-hue/NovaPlayer-TMA-Web), leave Netlify Base directory empty.
+# - If deploying from a parent monorepo, set Netlify Base directory to: NovaPlayer-TMA-Web
+
+[build]
+  publish = "."
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+  external_node_modules = ["express", "firebase-admin"]
+
+# Route all /api/tma/* requests same-origin to the Netlify Serverless Function
+[[redirects]]
+  from = "/api/tma/*"
+  to = "/.netlify/functions/tma/:splat"
+  status = 200
+  force = true
+
+# Block direct public access to backend/server/function/test/config files
+[[redirects]]
+  from = "/server/*"
+  to = "/404.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/netlify/*"
+  to = "/404.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/tests/*"
+  to = "/404.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/server.mjs"
+  to = "/404.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/package.json"
+  to = "/404.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/README.md"
+  to = "/404.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/netlify.toml"
+  to = "/404.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/.env*"
+  to = "/404.html"
+  status = 404
+  force = true
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Cache-Control = "no-store"

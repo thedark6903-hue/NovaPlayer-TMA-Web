@@ -2,9 +2,18 @@
   "name": "novaplayer-tma-web",
   "version": "1.0.0",
   "private": true,
-  "description": "NovaPlayer Telegram Mini App (v1)",
+  "type": "module",
+  "description": "NovaPlayer Telegram Mini App with Firebase Auth & Server-Verified Rewards",
   "scripts": {
-    "preview": "python3 -m http.server 4173",
-    "start": "npx --yes serve -l 4173 ."
+    "start": "node server.mjs",
+    "dev": "node server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "preview": "node server.mjs"
+  },
+  "dependencies": {
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "firebase-admin": "^14.5.1",
+    "serverless-http": "^4.0.0"
   }
 }
