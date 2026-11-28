@@ -170,10 +170,19 @@ export async function fetchRewardHistory(limit = 25) {
   return payload.rewardHistory || [];
 }
 
-export async function createRewardSession(provider = "monetag") {
+export async function createRewardSession(
+  provider = "monetag",
+  ymid = "",
+  requestVar = "playback_unlock"
+) {
   const payload = await requestJson("/api/tma/ad-session", {
     method: "POST",
-    body: { provider },
+    body: {
+      provider,
+      ...(ymid ? { ymid } : {}),
+      requestVar,
+      adType: "rewarded_interstitial",
+    },
     requireAuth: true,
   });
   return payload.session;
@@ -193,10 +202,12 @@ export async function submitRewardOutcome({ eventId, status, provider = "monetag
 }
 
 /**
- * Polls `/api/tma/playback-status` after a Monetag ad finishes so the UI updates
- * only when the S2S postback has verified `reward_event_type=valued` on the backend.
+ * Polls `/api/tma/playback-status` after a Monetag ad resolves so the UI updates
+ * ONLY when the S2S postback has verified `event_type=impression` and
+ * `reward_event_type=valued` on the backend.
  */
 export async function pollForVerifiedReward({
+  ymid = "",
   previousAdCount,
   previousDeadlineMs,
   attempts = 8,
@@ -206,14 +217,21 @@ export async function pollForVerifiedReward({
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     try {
       const status = await fetchPlaybackStatus();
-      if (
+      const countIncreased =
+        status && Number(status.rewardedAdCount || 0) > Number(previousAdCount || 0);
+      const deadlineExtended =
         status &&
-        (Number(status.rewardedAdCount || 0) > Number(previousAdCount || 0) ||
-          (typeof status.rewardDeadlineMs === "number" &&
-            status.rewardDeadlineMs > Number(previousDeadlineMs || 0)))
-      ) {
-        await fetchRewardHistory().catch(() => {});
-        return { credited: true, playbackStatus: status };
+        typeof status.rewardDeadlineMs === "number" &&
+        status.rewardDeadlineMs > Number(previousDeadlineMs || 0);
+
+      if (countIncreased || deadlineExtended) {
+        const history = await fetchRewardHistory().catch(() => []);
+        const matchedEvent = ymid
+          ? history.find((item) => item && (item.ymid === ymid || item.eventId === ymid))
+          : null;
+        if (!matchedEvent || matchedEvent.credited === true) {
+          return { credited: true, playbackStatus: status };
+        }
       }
     } catch {
       // Continue polling briefly while S2S postback arrives

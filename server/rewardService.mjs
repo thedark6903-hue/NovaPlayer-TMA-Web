@@ -6,6 +6,7 @@ export const AD_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 const TELEGRAM_USERS_COLLECTION = "telegramUsers";
 const REWARD_HISTORY_SUBCOLLECTION = "rewardHistory";
+const MONETAG_SESSIONS_COLLECTION = "monetagSessions";
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{4,128}$/;
 const VALID_TELEGRAM_ID_REGEX = /^[0-9]{1,20}$/;
@@ -158,19 +159,58 @@ export async function ensureVerifiedTelegramUser(db, verifiedUser, { nowMs = Dat
 }
 
 /**
- * Issues a single-use pending reward session ID (`ad_<telegramId>_<uuid>`)
- * stored at `telegramUsers/{telegramId}/rewardHistory/{eventId}` and passed as `ymid` to Monetag.
+ * Resolves the authoritative authenticated Telegram user ID bound to a pending/finalized `ymid`.
+ * Never trusts an unverified query `telegram_id` parameter alone.
+ */
+export async function resolveAuthenticatedYmidOwner(db, ymid) {
+  assertValidEventId(ymid);
+  const cleanYmid = ymid.trim();
+  const mapSnap = await db.collection(MONETAG_SESSIONS_COLLECTION).doc(cleanYmid).get();
+  if (mapSnap.exists) {
+    const data = mapSnap.data();
+    if (data && typeof data.telegramId === "string" && VALID_TELEGRAM_ID_REGEX.test(data.telegramId)) {
+      return data.telegramId;
+    }
+  }
+  return extractTelegramIdFromEventId(cleanYmid);
+}
+
+/**
+ * Issues or registers a single-use pending reward session ID (`ymid`)
+ * bound atomically to the authenticated `telegramId` at both
+ * `monetagSessions/{ymid}` and `telegramUsers/{telegramId}/rewardHistory/{ymid}`.
  */
 export async function createPendingRewardSession(
   db,
-  { telegramId, provider = "monetag", nowMs = Date.now() }
+  {
+    telegramId,
+    ymid = "",
+    provider = "monetag",
+    adType = "rewarded_interstitial",
+    requestVar = "playback_unlock",
+    nowMs = Date.now(),
+  }
 ) {
   assertValidTelegramId(telegramId);
   const safeProvider = sanitizeProvider(provider);
+  const safeAdType = sanitizeProvider(adType, "rewarded_interstitial");
+  const safeRequestVar = sanitizeProvider(requestVar, "playback_unlock");
+
+  let eventId;
+  if (typeof ymid === "string" && ymid.trim().length > 0) {
+    eventId = ymid.trim();
+    assertValidEventId(eventId);
+    const embeddedOwner = extractTelegramIdFromEventId(eventId);
+    if (embeddedOwner && embeddedOwner !== telegramId) {
+      throw new RewardServiceError("ymid does not belong to authenticated user.", 403);
+    }
+  } else {
+    eventId = `ad_${telegramId}_${crypto.randomUUID()}`;
+  }
 
   const userRef = db.collection(TELEGRAM_USERS_COLLECTION).doc(telegramId);
-  const eventId = `ad_${telegramId}_${crypto.randomUUID()}`;
   const eventRef = userRef.collection(REWARD_HISTORY_SUBCOLLECTION).doc(eventId);
+  const sessionMapRef = db.collection(MONETAG_SESSIONS_COLLECTION).doc(eventId);
 
   return await db.runTransaction(async (tx) => {
     const userSnap = await tx.get(userRef);
@@ -182,10 +222,20 @@ export async function createPendingRewardSession(
       throw new RewardServiceError("Account is not active.", 403);
     }
 
+    const [sessionMapSnap, eventSnap] = await Promise.all([
+      tx.get(sessionMapRef),
+      tx.get(eventRef),
+    ]);
+    if (sessionMapSnap.exists || eventSnap.exists) {
+      throw new RewardServiceError("Reward session ymid already exists.", 409);
+    }
+
     const sessionDoc = {
       eventId,
+      ymid: eventId,
       telegramId,
-      adType: "rewarded_video",
+      adType: safeAdType,
+      requestVar: safeRequestVar,
       status: "pending",
       credited: false,
       rewardMs: 0,
@@ -197,6 +247,16 @@ export async function createPendingRewardSession(
       completedAt: null,
     };
 
+    tx.set(sessionMapRef, {
+      ymid: eventId,
+      eventId,
+      telegramId,
+      provider: safeProvider,
+      adType: safeAdType,
+      requestVar: safeRequestVar,
+      createdAt: nowMs,
+      expiresAt: nowMs + AD_SESSION_TTL_MS,
+    });
     tx.set(eventRef, sessionDoc);
     return sessionDoc;
   });
@@ -283,8 +343,9 @@ export async function processRewardAttempt(
     if (status !== "completed") {
       const failedEvent = {
         eventId,
+        ymid: eventId,
         telegramId,
-        adType: "rewarded_video",
+        adType: eventSnap.exists ? eventSnap.data().adType || "rewarded_interstitial" : "rewarded_interstitial",
         status,
         credited: false,
         rewardMs: 0,
@@ -332,8 +393,9 @@ export async function processRewardAttempt(
 
     const completedEvent = {
       eventId,
+      ymid: eventId,
       telegramId,
-      adType: "rewarded_video",
+      adType: eventSnap.exists ? eventSnap.data().adType || "rewarded_interstitial" : "rewarded_interstitial",
       status: "completed",
       credited: true,
       rewardMs: REWARD_UNLOCK_DURATION_MS,

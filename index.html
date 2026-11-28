@@ -7,6 +7,8 @@
   <title>NovaPlayer — Telegram Mini App</title>
   <!-- Official Telegram Mini App SDK -->
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <!-- Monetag Rewarded Interstitial SDK -->
+  <script src='//libtl.com/sdk.js' data-zone='12373380' data-sdk='show_12373380'></script>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -221,6 +223,7 @@
           Your 10 minutes of unlocked playback has ended. Unlock 10 more minutes of uninterrupted playback to continue.
         </p>
         <p class="dialog-subtext">Your current video position is preserved.</p>
+        <p id="unlock-dialog-status" class="dialog-status hidden" role="status" aria-live="polite"></p>
 
         <div class="dialog-actions">
           <button id="unlock-dialog-close" type="button" class="dialog-text-btn">Close</button>
@@ -228,7 +231,7 @@
             <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18" aria-hidden="true">
               <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 14.5v-9l6 4.5-6 4.5z"/>
             </svg>
-            <span>Unlock (+10 Mins)</span>
+            <span>Watch Ad (+10 Mins)</span>
           </button>
         </div>
       </div>

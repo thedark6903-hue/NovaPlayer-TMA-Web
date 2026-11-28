@@ -29,9 +29,14 @@ import {
   getUserPlaybackStatus,
   RewardServiceError,
 } from "../server/rewardService.mjs";
+import { deleteApp, getApps } from "firebase-admin/app";
 import { createTmaApiRouter } from "../server/app.mjs";
 import netlifyDefaultHandler, { createTmaNetlifyWebHandler } from "../netlify/functions/tma.mjs";
-import { resolveServiceAccountFromEnv, getCredentialMode } from "../server/firebaseAdmin.mjs";
+import {
+  resolveServiceAccountFromEnv,
+  getCredentialMode,
+  getFirebaseAdmin,
+} from "../server/firebaseAdmin.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -284,7 +289,7 @@ test("Per-instance rate limiter enforces maxRequests and returns HTTP 429 with R
   assert.equal(nextCount, 3);
 });
 
-test("Monetag S2S postback endpoint verifies secret, valued status, zone_id, and handles retries idempotently", async () => {
+test("Monetag S2S postback endpoint verifies secret, valued impression, zone_id 12373380, click filtering, user binding, and idempotent retries", async () => {
   const db = createInMemoryFirestore();
   const prevBot = process.env.TELEGRAM_BOT_TOKEN;
   const prevSecret = process.env.SESSION_SECRET;
@@ -294,7 +299,7 @@ test("Monetag S2S postback endpoint verifies secret, valued status, zone_id, and
   const botToken = ["111222", "monetag_test"].join(":");
   const sessionSecret = "monetag_test_session_secret_32bytes";
   const monetagSecret = "monetag_s2s_postback_secret_987654";
-  const zoneId = "9876543";
+  const zoneId = "12373380";
   const fakeNowMs = 1_764_000_000_000;
 
   process.env.TELEGRAM_BOT_TOKEN = botToken;
@@ -305,30 +310,43 @@ test("Monetag S2S postback endpoint verifies secret, valued status, zone_id, and
   const server = await startTestServer(db, { nowFn: () => fakeNowMs });
 
   try {
-    const initData = buildSignedInitData(
-      { id: 33445566, first_name: "MonetagUser", username: "muser" },
+    const initDataA = buildSignedInitData(
+      { id: 33445566, first_name: "MonetagUserA", username: "muser_a" },
       botToken,
       Math.floor(fakeNowMs / 1000) - 5
     );
+    const initDataB = buildSignedInitData(
+      { id: 77889900, first_name: "MonetagUserB", username: "muser_b" },
+      botToken,
+      Math.floor(fakeNowMs / 1000) - 4
+    );
 
-    const authRes = await fetch(`${server.baseUrl}/api/tma/auth`, {
+    const authResA = await fetch(`${server.baseUrl}/api/tma/auth`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ initData }),
+      body: JSON.stringify({ initData: initDataA }),
     });
-    assert.equal(authRes.status, 200);
-    const authBody = await authRes.json();
-    assert.equal(authBody.monetagZoneId, zoneId);
-    const token = authBody.sessionToken;
+    assert.equal(authResA.status, 200);
+    const authBodyA = await authResA.json();
+    assert.equal(authBodyA.monetagZoneId, "12373380");
+    const tokenA = authBodyA.sessionToken;
+
+    const authResB = await fetch(`${server.baseUrl}/api/tma/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initData: initDataB }),
+    });
+    assert.equal(authResB.status, 200);
+    const { sessionToken: tokenB } = await authResB.json();
 
     // 1. Create pending Monetag session -> ymid embeds telegramId
     const sessRes = await fetch(`${server.baseUrl}/api/tma/ad-session`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${tokenA}`,
       },
-      body: JSON.stringify({ provider: "monetag" }),
+      body: JSON.stringify({ provider: "monetag", requestVar: "playback_unlock" }),
     });
     assert.equal(sessRes.status, 201);
     const { session } = await sessRes.json();
@@ -336,34 +354,87 @@ test("Monetag S2S postback endpoint verifies secret, valued status, zone_id, and
 
     // 2. Wrong postback secret rejected with 403
     const badSecretRes = await fetch(
-      `${server.baseUrl}/api/tma/monetag/postback?secret=wrong&ymid=${encodeURIComponent(session.eventId)}&zone_id=${zoneId}&reward_event_type=valued&telegram_id=33445566`
+      `${server.baseUrl}/api/tma/monetag/postback?secret=wrong&ymid=${encodeURIComponent(session.eventId)}&zone_id=${zoneId}&event_type=impression&reward_event_type=valued&telegram_id=33445566`
     );
     assert.equal(badSecretRes.status, 403);
 
-    // 3. Wrong zone_id rejected with 400
+    // 3. Wrong or missing zone_id rejected with 400
     const badZoneRes = await fetch(
-      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(session.eventId)}&zone_id=0000000&reward_event_type=valued&telegram_id=33445566`
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(session.eventId)}&zone_id=0000000&event_type=impression&reward_event_type=valued&telegram_id=33445566`
     );
     assert.equal(badZoneRes.status, 400);
 
-    // 4. Non-valued Monetag postback returns 200 without crediting
+    const missingZoneRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(session.eventId)}&event_type=impression&reward_event_type=valued&telegram_id=33445566`
+    );
+    assert.equal(missingZoneRes.status, 400);
+
+    // 4. Click event BEFORE impression must NOT grant reward or block subsequent valued impression
+    const preClickRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(session.eventId)}&zone_id=${zoneId}&event_type=click&reward_event_type=valued&telegram_id=33445566`
+    );
+    assert.equal(preClickRes.status, 200);
+    const preClickBody = await preClickRes.json();
+    assert.equal(preClickBody.credited, false);
+    assert.equal(preClickBody.reason, "click_not_rewarded");
+
+    // 5. Banner event must NOT grant reward
+    const bannerRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(session.eventId)}&zone_id=${zoneId}&event_type=impression&ad_type=banner&reward_event_type=valued&telegram_id=33445566`
+    );
+    assert.equal(bannerRes.status, 200);
+    const bannerBody = await bannerRes.json();
+    assert.equal(bannerBody.credited, false);
+    assert.equal(bannerBody.reason, "banner_not_rewarded");
+
+    // 6. Non-valued Monetag impression returns 200 without crediting
     const nonValuedSessRes = await fetch(`${server.baseUrl}/api/tma/ad-session`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${tokenA}`,
       },
       body: JSON.stringify({ provider: "monetag" }),
     });
     const { session: nonValuedSess } = await nonValuedSessRes.json();
     const nonValuedRes = await fetch(
-      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(nonValuedSess.eventId)}&zone_id=${zoneId}&reward_event_type=non_valued&telegram_id=33445566`
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(nonValuedSess.eventId)}&zone_id=${zoneId}&event_type=impression&reward_event_type=non_valued&telegram_id=33445566`
     );
     assert.equal(nonValuedRes.status, 200);
     const nonValuedBody = await nonValuedRes.json();
     assert.equal(nonValuedBody.credited, false);
+    assert.equal(nonValuedBody.reason, "non_valued");
 
-    // 5. Valid valued Monetag postback grants +10m once, and concurrent retries stay idempotent (200)
+    // 7. Failed / rejected ad attempt cannot credit and blocks later completion on that ymid
+    const failedSessRes = await fetch(`${server.baseUrl}/api/tma/ad-session`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenA}`,
+      },
+      body: JSON.stringify({ provider: "monetag" }),
+    });
+    const { session: failedSess } = await failedSessRes.json();
+    const failedOutcomeRes = await fetch(`${server.baseUrl}/api/tma/reward`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenA}`,
+      },
+      body: JSON.stringify({ eventId: failedSess.eventId, status: "failed", provider: "monetag" }),
+    });
+    assert.equal(failedOutcomeRes.status, 400);
+    const failedOutcomeBody = await failedOutcomeRes.json();
+    assert.equal(failedOutcomeBody.credited, false);
+
+    const latePostbackOnFailedRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(failedSess.eventId)}&zone_id=${zoneId}&event_type=impression&reward_event_type=valued&telegram_id=33445566`
+    );
+    assert.equal(latePostbackOnFailedRes.status, 200);
+    const latePostbackOnFailedBody = await latePostbackOnFailedRes.json();
+    assert.equal(latePostbackOnFailedBody.credited, false);
+
+    // 8. Valid valued Monetag impression grants +10m once, and concurrent retries stay idempotent (200)
     const postbackUrl = `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(session.eventId)}&zone_id=${zoneId}&event_type=impression&reward_event_type=valued&telegram_id=33445566`;
     const [r1, r2, r3] = await Promise.all([
       fetch(postbackUrl),
@@ -377,21 +448,77 @@ test("Monetag S2S postback endpoint verifies secret, valued status, zone_id, and
     assert.equal(bodies.filter((b) => b.credited === true).length, 1);
     assert.equal(bodies.filter((b) => b.duplicate === true).length, 2);
 
-    // 6. Verify updated playback status via authenticated endpoint
-    const statusRes = await fetch(`${server.baseUrl}/api/tma/playback-status`, {
-      headers: { Authorization: `Bearer ${token}` },
+    // 9. Click event AFTER valued impression must NOT grant an additional reward
+    const postClickRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(session.eventId)}&zone_id=${zoneId}&event_type=click&reward_event_type=valued&telegram_id=33445566`
+    );
+    assert.equal(postClickRes.status, 200);
+    const postClickBody = await postClickRes.json();
+    assert.equal(postClickBody.credited, false);
+
+    // 10. Custom client-generated ymid bound to User A credits ONLY User A even if telegram_id query param is omitted
+    const customYmid = `show_custom_${crypto.randomUUID()}`;
+    const customSessRes = await fetch(`${server.baseUrl}/api/tma/ad-session`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenA}`,
+      },
+      body: JSON.stringify({
+        provider: "monetag",
+        ymid: customYmid,
+        requestVar: "playback_unlock",
+      }),
     });
-    assert.equal(statusRes.status, 200);
-    const { playbackStatus } = await statusRes.json();
-    assert.equal(playbackStatus.rewardedAdCount, 1);
+    assert.equal(customSessRes.status, 201);
+
+    // User B cannot hijack User A's ymid
+    const hijackSessRes = await fetch(`${server.baseUrl}/api/tma/ad-session`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenB}`,
+      },
+      body: JSON.stringify({ provider: "monetag", ymid: customYmid }),
+    });
+    assert.equal(hijackSessRes.status, 409);
+
+    // Mismatched telegram_id in postback is rejected (400)
+    const spoofedTgRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(customYmid)}&zone_id=${zoneId}&event_type=impression&reward_event_type=valued&telegram_id=77889900`
+    );
+    assert.equal(spoofedTgRes.status, 400);
+
+    // Omitting telegram_id still resolves User A via server-stored monetagSessions mapping
+    const customPostbackRes = await fetch(
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=${encodeURIComponent(customYmid)}&zone_id=${zoneId}&event_type=impression&reward_event_type=valued`
+    );
+    assert.equal(customPostbackRes.status, 200);
+    const customPostbackBody = await customPostbackRes.json();
+    assert.equal(customPostbackBody.credited, true);
+
+    // 11. Verify User A received 2 unlocks (+20m total) and User B received 0
+    const statusResA = await fetch(`${server.baseUrl}/api/tma/playback-status`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(statusResA.status, 200);
+    const { playbackStatus: statusA } = await statusResA.json();
+    assert.equal(statusA.rewardedAdCount, 2);
     assert.equal(
-      playbackStatus.rewardDeadlineMs,
-      fakeNowMs + INITIAL_STARTER_PLAYBACK_MS + REWARD_UNLOCK_DURATION_MS
+      statusA.rewardDeadlineMs,
+      fakeNowMs + INITIAL_STARTER_PLAYBACK_MS + 2 * REWARD_UNLOCK_DURATION_MS
     );
 
-    // 7. Unknown ymid returns 404 (never creates fake reward sessions)
+    const statusResB = await fetch(`${server.baseUrl}/api/tma/playback-status`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(statusResB.status, 200);
+    const { playbackStatus: statusB } = await statusResB.json();
+    assert.equal(statusB.rewardedAdCount, 0);
+
+    // 12. Unknown ymid returns 404 (never creates fake reward sessions)
     const unknownYmidRes = await fetch(
-      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=ad_33445566_nonexistent&zone_id=${zoneId}&reward_event_type=valued&telegram_id=33445566`
+      `${server.baseUrl}/api/tma/monetag/postback?secret=${monetagSecret}&ymid=ad_33445566_nonexistent&zone_id=${zoneId}&event_type=impression&reward_event_type=valued&telegram_id=33445566`
     );
     assert.equal(unknownYmidRes.status, 404);
 
@@ -842,6 +969,7 @@ test("Netlify Functions v2 ESM handler preserves all /api/tma/* and /.netlify/fu
         secret: monetagSecret,
         ymid,
         zone_id: zoneId,
+        event_type: "impression",
         reward_event_type: "valued",
         telegram_id: "44556677",
       },
@@ -937,6 +1065,48 @@ test("Firebase env credential resolver validates canonical FIREBASE_SERVICE_ACCO
   }
 });
 
+test("Firebase Admin credential initialization works when project_id is omitted from FIREBASE_SERVICE_ACCOUNT_JSON", async () => {
+  const prevJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const createdAppsBefore = getApps().slice();
+
+  try {
+    for (const app of createdAppsBefore) {
+      await deleteApp(app);
+    }
+
+    const { privateKey } = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+      client_email: "sa@novaplayer-17026.iam.gserviceaccount.com",
+      private_key: privateKey.replace(/\n/g, "\\n"),
+    });
+
+    assert.equal(getCredentialMode(), "service_account_env");
+    const credential = resolveServiceAccountFromEnv("novaplayer-17026");
+    assert.ok(credential);
+
+    const admin = getFirebaseAdmin();
+    assert.equal(admin.projectId, "novaplayer-17026");
+    assert.equal(
+      admin.firestoreDatabaseId,
+      "ai-studio-novaplayerandroi-0bb67106-fee6-4dcd-abf1-e0fba83d0be8"
+    );
+    assert.equal(admin.app.options.projectId, "novaplayer-17026");
+    assert.ok(admin.app.options.credential);
+    assert.ok(admin.db);
+  } finally {
+    for (const app of getApps()) {
+      await deleteApp(app);
+    }
+    if (prevJson !== undefined) process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevJson;
+    else delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  }
+});
+
 test("Netlify build publishes clean dist/ with only public frontend files and resolves publish = dist", () => {
   const tmaRoot = path.resolve(__dirname, "..");
   const netlifyToml = fs.readFileSync(path.join(tmaRoot, "netlify.toml"), "utf8");
@@ -958,4 +1128,29 @@ test("Netlify build publishes clean dist/ with only public frontend files and re
   const jsFiles = fs.readdirSync(path.join(distDir, "js")).sort();
   assert.deepEqual(jsFiles, ["apiClient.js", "app.js", "rewardManager.js", "telegram.js"]);
 });
+
+test("Frontend index.html includes Monetag SDK once in <head> and unlock flow uses playback_unlock safely", () => {
+  const tmaRoot = path.resolve(__dirname, "..");
+  const html = fs.readFileSync(path.join(tmaRoot, "index.html"), "utf8");
+  const headMatch = /<head>([\s\S]*?)<\/head>/i.exec(html);
+  assert.ok(headMatch, "<head> section must exist");
+
+  const sdkMatches = headMatch[1].match(/libtl\.com\/sdk\.js/g) || [];
+  assert.equal(sdkMatches.length, 1, "Monetag SDK script tag must appear exactly once in <head>");
+  assert.match(
+    headMatch[1],
+    /<script\s+src='\/\/libtl\.com\/sdk\.js'\s+data-zone='12373380'\s+data-sdk='show_12373380'><\/script>/
+  );
+
+  const appJs = fs.readFileSync(path.join(tmaRoot, "js/app.js"), "utf8");
+  assert.match(appJs, /requestVar:\s*"playback_unlock"/);
+  assert.match(appJs, /apiClient\.createRewardSession\("monetag",\s*ymid,\s*"playback_unlock"\)/);
+  assert.match(appJs, /apiClient\.pollForVerifiedReward\(/);
+  assert.match(appJs, /syncUnlockDialogState\("loading"/);
+  assert.match(appJs, /syncUnlockDialogState\("verifying"/);
+  assert.match(appJs, /syncUnlockDialogState\("success"/);
+  assert.match(appJs, /syncUnlockDialogState\("failure"/);
+  assert.doesNotMatch(appJs, /show_12373380\s*\(/);
+});
+
 

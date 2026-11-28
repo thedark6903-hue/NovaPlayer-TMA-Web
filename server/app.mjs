@@ -17,7 +17,7 @@ import {
   getUserRewardHistory,
   buildPlaybackStatus,
   verifyPostbackSecret,
-  extractTelegramIdFromEventId,
+  resolveAuthenticatedYmidOwner,
   RewardServiceError,
 } from "./rewardService.mjs";
 
@@ -235,19 +235,28 @@ export function createTmaApiRouter({ getAdmin = getFirebaseAdmin, nowFn = () => 
 
   /**
    * POST /api/tma/ad-session
-   * Issues a single-use pending reward session ID (`ad_<telegramId>_<uuid>`) when Monetag is configured.
+   * Associates a unique single-use `ymid` with the authenticated Telegram user (`req.tmaSession.telegramId`)
+   * when Monetag is configured. Never relies on client-supplied `telegramId`.
    */
   router.post("/ad-session", requireBearerSession, rewardLimiter, async (req, res) => {
     try {
       if (!isMonetagConfigured()) {
         return res.status(503).json({ ok: false, error: "Rewarded ads are not available yet." });
       }
-      const provider =
-        req.body && typeof req.body.provider === "string" ? req.body.provider : "monetag";
+      const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+      const provider = typeof body.provider === "string" ? body.provider : "monetag";
+      const ymid = typeof body.ymid === "string" ? body.ymid : "";
+      const requestVar =
+        typeof body.requestVar === "string" && body.requestVar.trim()
+          ? body.requestVar.trim()
+          : "playback_unlock";
       const db = getDb();
       const session = await createPendingRewardSession(db, {
         telegramId: req.tmaSession.telegramId,
+        ymid,
         provider,
+        adType: "rewarded_interstitial",
+        requestVar,
         nowMs: nowFn(),
       });
       res.status(201).json({ ok: true, session });
@@ -291,11 +300,14 @@ export function createTmaApiRouter({ getAdmin = getFirebaseAdmin, nowFn = () => 
    * Expected Monetag SSP Postback URL:
    * https://<backend-or-proxy>/api/tma/monetag/postback?secret=<MONETAG_POSTBACK_SECRET>&ymid={ymid}&zone_id={zone_id}&event_type={event_type}&reward_event_type={reward_event_type}&telegram_id={telegram_id}
    *
+   * Security guarantees:
    * - Returns 503 if Monetag is not configured yet
    * - Validates secret against server-only MONETAG_POSTBACK_SECRET (403 on mismatch)
-   * - Validates zone_id against MONETAG_ZONE_ID
-   * - Grants +10 minutes ONLY when reward_event_type === "valued" and pending ymid session exists
-   * - Always responds with HTTP 200 (never 3xx redirects) for idempotent retries
+   * - Requires zone_id matching MONETAG_ZONE_ID (400 if missing/mismatched)
+   * - Resolves authenticated user exclusively from server-bound ymid session (never client telegram_id alone)
+   * - Processes rewarded interstitial `event_type=impression` + `reward_event_type=valued` ONLY
+   * - Ignores click/banner/non-impression events without crediting and without blocking valid impressions
+   * - Grants +10 minutes and +1 rewardedAdCount atomically once per unique ymid
    */
   router.get("/monetag/postback", rewardLimiter, async (req, res) => {
     try {
@@ -310,32 +322,64 @@ export function createTmaApiRouter({ getAdmin = getFirebaseAdmin, nowFn = () => 
         return res.status(403).json({ ok: false, error: "Invalid Monetag postback secret." });
       }
 
+      const zoneIdParam =
+        typeof req.query.zone_id === "string" ? req.query.zone_id.trim() : "";
+      if (!zoneIdParam || zoneIdParam !== configuredZoneId) {
+        return res.status(400).json({ ok: false, error: "Invalid or missing Monetag zone_id." });
+      }
+
       const ymid = typeof req.query.ymid === "string" ? req.query.ymid.trim() : "";
+      const telegramIdParam =
+        typeof req.query.telegram_id === "string" ? req.query.telegram_id.trim() : "";
+
+      const db = getDb();
+      const associatedTelegramId = await resolveAuthenticatedYmidOwner(db, ymid);
+      if (!associatedTelegramId) {
+        return res.status(404).json({ ok: false, error: "Reward session not found for ymid." });
+      }
+      if (telegramIdParam && telegramIdParam !== associatedTelegramId) {
+        return res.status(400).json({ ok: false, error: "Mismatched telegram_id for ymid." });
+      }
+
+      const eventType =
+        typeof req.query.event_type === "string"
+          ? req.query.event_type.trim().toLowerCase()
+          : "";
+      const adTypeParam =
+        typeof req.query.ad_type === "string"
+          ? req.query.ad_type.trim().toLowerCase()
+          : typeof req.query.ad_format === "string"
+            ? req.query.ad_format.trim().toLowerCase()
+            : "";
+
+      if (adTypeParam === "banner") {
+        return res.status(200).json({
+          ok: true,
+          credited: false,
+          ignored: true,
+          reason: "banner_not_rewarded",
+        });
+      }
+
+      if (eventType !== "impression") {
+        return res.status(200).json({
+          ok: true,
+          credited: false,
+          ignored: true,
+          reason: eventType === "click" ? "click_not_rewarded" : "non_impression_event",
+        });
+      }
+
       const rewardEventType =
         typeof req.query.reward_event_type === "string"
           ? req.query.reward_event_type.trim().toLowerCase()
           : "";
-      const zoneIdParam =
-        typeof req.query.zone_id === "string" ? req.query.zone_id.trim() : "";
-      const telegramIdParam =
-        typeof req.query.telegram_id === "string" ? req.query.telegram_id.trim() : "";
 
-      if (zoneIdParam && zoneIdParam !== configuredZoneId) {
-        return res.status(400).json({ ok: false, error: "Mismatched Monetag zone_id." });
-      }
-
-      const telegramIdFromYmid = extractTelegramIdFromEventId(ymid);
-      const telegramId = telegramIdFromYmid || telegramIdParam;
-      if (!telegramId || (telegramIdFromYmid && telegramIdParam && telegramIdFromYmid !== telegramIdParam)) {
-        return res.status(400).json({ ok: false, error: "Invalid or mismatched ymid/telegram_id." });
-      }
-
-      const db = getDb();
       if (rewardEventType !== "valued") {
-        // Record non-valued / incomplete Monetag event without crediting, return 200 to prevent unnecessary retries
+        // Record non-valued / incomplete Monetag impression without crediting, return 200 to prevent unnecessary retries
         try {
           await processRewardAttempt(db, {
-            telegramId,
+            telegramId: associatedTelegramId,
             eventId: ymid,
             status: "incomplete",
             provider: "monetag",
@@ -353,7 +397,7 @@ export function createTmaApiRouter({ getAdmin = getFirebaseAdmin, nowFn = () => 
       }
 
       const result = await processRewardAttempt(db, {
-        telegramId,
+        telegramId: associatedTelegramId,
         eventId: ymid,
         status: "completed",
         provider: "monetag",

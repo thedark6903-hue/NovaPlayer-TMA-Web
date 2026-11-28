@@ -51,6 +51,7 @@ const unlockControlsBtn = document.getElementById("unlock-controls-btn");
 
 const unlockDialogBackdrop = document.getElementById("unlock-dialog-backdrop");
 const unlockDialogBody = document.getElementById("unlock-dialog-body");
+const unlockDialogStatus = document.getElementById("unlock-dialog-status");
 const unlockDialogClose = document.getElementById("unlock-dialog-close");
 const unlockDialogAction = document.getElementById("unlock-dialog-action");
 const unlockDialogActionLabel = unlockDialogAction.querySelector("span");
@@ -362,17 +363,27 @@ function updateRewardUi(snapshot) {
   playerTimerValue.textContent = `${snapshot.formattedTime} (+10m)`;
 }
 
-function syncUnlockDialogState() {
+let monetagScriptPromise = null;
+let rewardRequestInFlight = false;
+let unlockCloseTimeoutId = null;
+
+function setUnlockDialogStatus(text = "", variant = "neutral") {
+  if (!unlockDialogStatus) return;
+  unlockDialogStatus.classList.remove("is-success", "is-error");
+  if (!text) {
+    unlockDialogStatus.textContent = "";
+    unlockDialogStatus.classList.add("hidden");
+    return;
+  }
+  if (variant === "success") unlockDialogStatus.classList.add("is-success");
+  if (variant === "error") unlockDialogStatus.classList.add("is-error");
+  unlockDialogStatus.textContent = text;
+  unlockDialogStatus.classList.remove("hidden");
+}
+
+function syncUnlockDialogState(mode = "idle", statusMessage = "") {
   const configured = rewardManager.isProviderConfigured();
-  if (configured) {
-    unlockDialogBody.textContent =
-      "Your 10 minutes of unlocked playback has ended. Unlock 10 more minutes of uninterrupted playback to continue.";
-    unlockDialogAction.disabled = false;
-    unlockDialogAction.setAttribute("aria-disabled", "false");
-    if (unlockDialogActionLabel) {
-      unlockDialogActionLabel.textContent = "Unlock (+10 Mins)";
-    }
-  } else {
+  if (!configured) {
     unlockDialogBody.textContent =
       "Rewarded ads are not available yet. Additional playback unlock will be enabled after ad setup is complete.";
     unlockDialogAction.disabled = true;
@@ -380,12 +391,67 @@ function syncUnlockDialogState() {
     if (unlockDialogActionLabel) {
       unlockDialogActionLabel.textContent = "Ads Not Available Yet";
     }
+    setUnlockDialogStatus("");
+    return;
+  }
+
+  unlockDialogBody.textContent =
+    "Your 10 minutes of unlocked playback has ended. Watch a short rewarded ad to unlock 10 more minutes of uninterrupted playback.";
+
+  if (mode === "loading") {
+    unlockDialogAction.disabled = true;
+    unlockDialogAction.setAttribute("aria-disabled", "true");
+    if (unlockDialogActionLabel) {
+      unlockDialogActionLabel.textContent = "Loading Ad...";
+    }
+    setUnlockDialogStatus(statusMessage || "Preparing rewarded ad...", "neutral");
+    return;
+  }
+
+  if (mode === "verifying") {
+    unlockDialogAction.disabled = true;
+    unlockDialogAction.setAttribute("aria-disabled", "true");
+    if (unlockDialogActionLabel) {
+      unlockDialogActionLabel.textContent = "Verifying Reward...";
+    }
+    setUnlockDialogStatus(
+      statusMessage || "Ad finished. Waiting for server reward verification...",
+      "neutral"
+    );
+    return;
+  }
+
+  if (mode === "success") {
+    unlockDialogAction.disabled = true;
+    unlockDialogAction.setAttribute("aria-disabled", "true");
+    if (unlockDialogActionLabel) {
+      unlockDialogActionLabel.textContent = "Unlocked (+10 Mins)";
+    }
+    setUnlockDialogStatus(statusMessage || "+10 minutes playback unlocked!", "success");
+    return;
+  }
+
+  unlockDialogAction.disabled = false;
+  unlockDialogAction.setAttribute("aria-disabled", "false");
+  if (unlockDialogActionLabel) {
+    unlockDialogActionLabel.textContent = "Watch Ad (+10 Mins)";
+  }
+  if (mode === "failure" && statusMessage) {
+    setUnlockDialogStatus(statusMessage, "error");
+  } else {
+    setUnlockDialogStatus("");
   }
 }
 
 function openUnlockDialog() {
+  if (unlockCloseTimeoutId) {
+    clearTimeout(unlockCloseTimeoutId);
+    unlockCloseTimeoutId = null;
+  }
   state.unlockDialogOpen = true;
-  syncUnlockDialogState();
+  if (!rewardRequestInFlight) {
+    syncUnlockDialogState("idle");
+  }
   unlockDialogBackdrop.classList.remove("hidden");
   if (apiClient.isAuthenticated()) {
     apiClient.fetchPlaybackStatus().catch(() => {});
@@ -393,12 +459,21 @@ function openUnlockDialog() {
 }
 
 function closeUnlockDialog() {
+  if (unlockCloseTimeoutId) {
+    clearTimeout(unlockCloseTimeoutId);
+    unlockCloseTimeoutId = null;
+  }
   state.unlockDialogOpen = false;
   unlockDialogBackdrop.classList.add("hidden");
 }
 
-let monetagScriptPromise = null;
-let rewardRequestInFlight = false;
+function generateUniqueYmid(telegramId) {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  return telegramId ? `ad_${telegramId}_${rand}` : `ad_session_${rand}`;
+}
 
 function ensureMonetagSdkLoaded(zoneId) {
   if (!zoneId) {
@@ -411,26 +486,61 @@ function ensureMonetagSdkLoaded(zoneId) {
   if (monetagScriptPromise) {
     return monetagScriptPromise;
   }
+
   monetagScriptPromise = new Promise((resolve, reject) => {
+    const existingScript =
+      document.querySelector(`script[data-sdk="${fnName}"]`) ||
+      document.querySelector(`script[data-zone="${zoneId}"]`);
+
+    const startedAt = Date.now();
+    const timeoutMs = 6000;
+    const pollInterval = setInterval(() => {
+      if (typeof window[fnName] === "function") {
+        clearInterval(pollInterval);
+        resolve(window[fnName]);
+      } else if (Date.now() - startedAt >= timeoutMs) {
+        clearInterval(pollInterval);
+        monetagScriptPromise = null;
+        reject(new Error("Rewarded ad SDK did not initialize."));
+      }
+    }, 100);
+
+    const onError = () => {
+      clearInterval(pollInterval);
+      monetagScriptPromise = null;
+      reject(new Error("Failed to load Monetag SDK."));
+    };
+
+    if (existingScript) {
+      existingScript.addEventListener(
+        "load",
+        () => {
+          if (typeof window[fnName] === "function") {
+            clearInterval(pollInterval);
+            resolve(window[fnName]);
+          }
+        },
+        { once: true }
+      );
+      existingScript.addEventListener("error", onError, { once: true });
+      return;
+    }
+
     const script = document.createElement("script");
-    script.src = "https://libtl.com/sdk.js";
+    script.src = "//libtl.com/sdk.js";
     script.async = true;
     script.dataset.zone = zoneId;
     script.dataset.sdk = fnName;
     script.onload = () => {
       if (typeof window[fnName] === "function") {
+        clearInterval(pollInterval);
         resolve(window[fnName]);
-      } else {
-        monetagScriptPromise = null;
-        reject(new Error("Monetag SDK did not initialize."));
       }
     };
-    script.onerror = () => {
-      monetagScriptPromise = null;
-      reject(new Error("Failed to load Monetag SDK."));
-    };
+    script.onerror = onError;
     document.head.appendChild(script);
   });
+
   return monetagScriptPromise;
 }
 
@@ -440,7 +550,8 @@ async function handleUnlockActionRequested() {
     return;
   }
 
-  if (!apiClient.getCurrentUser()) {
+  const currentUser = apiClient.getCurrentUser();
+  if (!currentUser) {
     showToast("Open inside Telegram to sign in and unlock playback.");
     return;
   }
@@ -453,40 +564,54 @@ async function handleUnlockActionRequested() {
   const zoneId = rewardManager.getProviderZoneId();
   const prevCount = rewardManager.getAdCount();
   const prevDeadline = rewardManager.getRewardDeadlineMs();
+  const ymid = generateUniqueYmid(currentUser.telegramId);
   let session = null;
 
+  syncUnlockDialogState("loading", "Loading rewarded ad...");
+
   try {
+    session = await apiClient.createRewardSession("monetag", ymid, "playback_unlock");
     const showAd = await ensureMonetagSdkLoaded(zoneId);
-    session = await apiClient.createRewardSession("monetag");
 
     await showAd({
-      ymid: session.eventId,
-      requestVar: "unlock_10m",
+      ymid: session.ymid || session.eventId || ymid,
+      requestVar: "playback_unlock",
     });
 
-    // Never trust client-side SDK completion directly; wait for S2S Monetag postback credit
+    // Never grant rewards when the Promise resolves alone; verify S2S Monetag postback credit
+    syncUnlockDialogState("verifying", "Verifying rewarded ad with server...");
     showToast("Verifying rewarded ad...");
+
     const result = await apiClient.pollForVerifiedReward({
+      ymid: session.ymid || session.eventId || ymid,
       previousAdCount: prevCount,
       previousDeadlineMs: prevDeadline,
     });
 
     if (result.credited) {
-      closeUnlockDialog();
+      syncUnlockDialogState("success", "+10 minutes playback unlocked!");
       showToast("+10 minutes playback unlocked.");
+      unlockCloseTimeoutId = setTimeout(() => {
+        closeUnlockDialog();
+      }, 750);
     } else {
-      showToast("Reward verification pending; it will unlock automatically once confirmed.");
+      syncUnlockDialogState(
+        "failure",
+        "Reward verification pending or ad was not valued. Playback unlocks only after server confirmation."
+      );
+      showToast("Reward verification pending; no playback time added yet.");
     }
   } catch {
     if (session && session.eventId) {
       await apiClient
         .submitRewardOutcome({
           eventId: session.eventId,
-          status: "closed",
+          status: "failed",
           provider: "monetag",
         })
         .catch(() => {});
     }
+    syncUnlockDialogState("failure", "Ad could not be completed. No playback time was added.");
     showToast("Ad was not completed. No playback time added.");
   } finally {
     rewardRequestInFlight = false;
@@ -914,9 +1039,8 @@ function initApp() {
     rawInitData: getTelegramInitData(),
     onConfig: ({ monetagZoneId }) => {
       rewardManager.setProviderZoneId(monetagZoneId || "");
-      syncUnlockDialogState();
-      if (monetagZoneId) {
-        ensureMonetagSdkLoaded(monetagZoneId).catch(() => {});
+      if (!rewardRequestInFlight) {
+        syncUnlockDialogState("idle");
       }
     },
     onUserRecord: (record) => {
