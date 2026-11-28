@@ -14,14 +14,15 @@ Free-tier MVP Telegram Mini App dedicated exclusively to Firebase project **`nov
   - Once configured, rewards (+10 minutes) are granted **only** when Monetag's server calls `GET /api/tma/monetag/postback` with matching `MONETAG_POSTBACK_SECRET` and `reward_event_type=valued`.
 
 ## Netlify Deployment Setup (Free Tier)
-1. **Base directory**: `NovaPlayer-TMA-Web`
-2. **Publish directory**: `.`
-3. **Functions directory**: `netlify/functions` (configured in `netlify.toml`)
-4. **Required Netlify Server Environment Variables** (mark as Secret / Functions-only):
+1. **Base directory**: leave blank if deploying from the standalone `thedark6903-hue/NovaPlayer-TMA-Web` repo root (or `NovaPlayer-TMA-Web` if in a monorepo)
+2. **Build command**: `npm run build`
+3. **Publish directory**: `dist`
+4. **Functions directory**: `netlify/functions` (ESM v2 configured in `netlify.toml`)
+5. **Required Netlify Server Environment Variables** (mark as Secret / Functions-only):
    - `TELEGRAM_BOT_TOKEN`
    - `SESSION_SECRET`
-   - `FIREBASE_SERVICE_ACCOUNT_JSON` (minimum-permission `roles/datastore.user` service account JSON when deploying outside Google Cloud)
-5. **Optional / Deferred Netlify Environment Variables** (after Monetag registration):
+   - `FIREBASE_SERVICE_ACCOUNT_JSON` — **exact required name** expected by `server/firebaseAdmin.mjs` (single-line JSON for a minimum-permission `roles/datastore.user` service account; do **not** use legacy `FIREBASE_ADMIN_CREDENTIALS_JSON`)
+6. **Optional / Deferred Netlify Environment Variables** (after Monetag registration):
    - `MONETAG_ZONE_ID`
    - `MONETAG_POSTBACK_SECRET`
 

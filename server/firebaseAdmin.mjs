@@ -1,14 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { initializeApp, getApps, getApp, cert } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_CANDIDATES = [
-  path.resolve(__dirname, "../../firebase-applet-config.json"),
-  path.resolve(__dirname, "../firebase-applet-config.json"),
-];
+function getConfigCandidates() {
+  const cwd = process.cwd();
+  return [
+    path.resolve(cwd, "firebase-applet-config.json"),
+    path.resolve(cwd, "../firebase-applet-config.json"),
+  ];
+}
 
 let cachedConfig = null;
 
@@ -18,7 +19,7 @@ export function getFirebaseConfig() {
   let projectId = process.env.FIREBASE_PROJECT_ID?.trim() || "";
   let firestoreDatabaseId = process.env.FIRESTORE_DATABASE_ID?.trim() || "";
 
-  for (const candidatePath of CONFIG_CANDIDATES) {
+  for (const candidatePath of getConfigCandidates()) {
     try {
       const raw = fs.readFileSync(candidatePath, "utf8");
       const parsed = JSON.parse(raw);
@@ -52,12 +53,12 @@ export function getFirebaseProjectId() {
 }
 
 /**
- * Resolves Firebase Admin credentials exclusively from server-side environment variables
+ * Resolves Firebase Admin credentials exclusively from the standardized
+ * FIREBASE_SERVICE_ACCOUNT_JSON server-side environment variable
  * (never from frontend files or committed key JSON files).
  *
- * - Netlify Functions: provide FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY)
- *   in Netlify server-side Environment Variables.
- * - Local / Google environments: falls back to Application Default Credentials when env vars are unset.
+ * - Netlify Functions: set FIREBASE_SERVICE_ACCOUNT_JSON in Netlify server-side Environment Variables.
+ * - Local / Google environments: falls back to Application Default Credentials when FIREBASE_SERVICE_ACCOUNT_JSON is unset.
  */
 export function resolveServiceAccountFromEnv(expectedProjectId) {
   const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() || "";
@@ -72,7 +73,9 @@ export function resolveServiceAccountFromEnv(expectedProjectId) {
       !parsed ||
       typeof parsed !== "object" ||
       typeof parsed.client_email !== "string" ||
-      typeof parsed.private_key !== "string"
+      !parsed.client_email.trim() ||
+      typeof parsed.private_key !== "string" ||
+      !parsed.private_key.trim()
     ) {
       throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON is missing client_email or private_key.");
     }
@@ -93,24 +96,11 @@ export function resolveServiceAccountFromEnv(expectedProjectId) {
     });
   }
 
-  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim() || "";
-  const privateKey = process.env.FIREBASE_PRIVATE_KEY?.trim() || "";
-  if (clientEmail && privateKey) {
-    return cert({
-      projectId: expectedProjectId,
-      clientEmail,
-      privateKey: privateKey.replace(/\\n/g, "\n"),
-    });
-  }
-
   return null;
 }
 
 export function getCredentialMode() {
-  if (
-    process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ||
-    (process.env.FIREBASE_CLIENT_EMAIL?.trim() && process.env.FIREBASE_PRIVATE_KEY?.trim())
-  ) {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()) {
     return "service_account_env";
   }
   return "application_default_credentials";

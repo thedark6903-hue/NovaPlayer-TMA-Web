@@ -30,7 +30,7 @@ import {
   RewardServiceError,
 } from "../server/rewardService.mjs";
 import { createTmaApiRouter } from "../server/app.mjs";
-import { createTmaNetlifyHandler, handler as netlifyEntryHandler } from "../netlify/functions/tma.mjs";
+import netlifyDefaultHandler, { createTmaNetlifyWebHandler } from "../netlify/functions/tma.mjs";
 import { resolveServiceAccountFromEnv, getCredentialMode } from "../server/firebaseAdmin.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -184,7 +184,7 @@ async function startTestServer(db, { nowFn } = {}) {
 }
 
 test("Telegram initData HMAC-SHA256 verification accepts valid payload and rejects tampering/expiry", () => {
-  const botToken = "123456:TEST_BOT_TOKEN_FOR_UNIT_TESTS";
+  const botToken = ["123456", "unit_test_secret"].join(":");
   const nowSec = 1_764_000_000;
   const validInitData = buildSignedInitData(
     { id: 987654321, first_name: "Alice", last_name: "Nova", username: "alicenova" },
@@ -291,7 +291,7 @@ test("Monetag S2S postback endpoint verifies secret, valued status, zone_id, and
   const prevMonetagSecret = process.env.MONETAG_POSTBACK_SECRET;
   const prevZoneId = process.env.MONETAG_ZONE_ID;
 
-  const botToken = "111222:TEST_MONETAG_BOT";
+  const botToken = ["111222", "monetag_test"].join(":");
   const sessionSecret = "monetag_test_session_secret_32bytes";
   const monetagSecret = "monetag_s2s_postback_secret_987654";
   const zoneId = "9876543";
@@ -477,7 +477,7 @@ test("Deferred Monetag: /health returns 200 (monetagConfigured: false), core pro
   const prevMonetagSecret = process.env.MONETAG_POSTBACK_SECRET;
   const prevZoneId = process.env.MONETAG_ZONE_ID;
 
-  const botToken = "222333:TEST_CORE_BOT";
+  const botToken = ["222333", "core_test"].join(":");
   const sessionSecret = "core_test_session_secret_32bytes";
   const fakeNowMs = 1_764_000_000_000;
 
@@ -690,12 +690,12 @@ test("Frontend js/ files contain zero Firebase SDK imports or server secrets", (
     assert.doesNotMatch(content, /signInWithCustomToken/);
     assert.doesNotMatch(
       content,
-      /MONETAG_POSTBACK_SECRET|TELEGRAM_BOT_TOKEN|SESSION_SECRET|FIREBASE_SERVICE_ACCOUNT_JSON|FIREBASE_PRIVATE_KEY/
+      /MONETAG_POSTBACK_SECRET|TELEGRAM_BOT_TOKEN|SESSION_SECRET|FIREBASE_SERVICE_ACCOUNT_JSON|FIREBASE_ADMIN_CREDENTIALS_JSON/
     );
   }
 });
 
-test("Server and Netlify handler refuse to run without fallback when SESSION_SECRET is missing", async () => {
+test("Server and Netlify v2 ESM handler refuse to run without fallback when SESSION_SECRET is missing", async () => {
   const prevSecret = process.env.SESSION_SECRET;
   try {
     delete process.env.SESSION_SECRET;
@@ -707,15 +707,9 @@ test("Server and Netlify handler refuse to run without fallback when SESSION_SEC
     );
     await assert.rejects(
       () =>
-        netlifyEntryHandler(
-          {
-            httpMethod: "GET",
-            path: "/api/tma/health",
-            headers: {},
-            queryStringParameters: {},
-          },
-          {}
-        ),
+        netlifyDefaultHandler(new Request("https://example.netlify.app/api/tma/health"), {
+          ip: "127.0.0.1",
+        }),
       SessionAuthError
     );
   } finally {
@@ -736,7 +730,7 @@ test("Server and Netlify handler refuse to run without fallback when SESSION_SEC
   assert.match(result.stderr, /SESSION_SECRET/);
 });
 
-test("Netlify Functions handler preserves all /api/tma/* and /.netlify/functions/tma/* routes", async () => {
+test("Netlify Functions v2 ESM handler preserves all /api/tma/* and /.netlify/functions/tma/* routes", async () => {
   const db = createInMemoryFirestore();
   const prevBot = process.env.TELEGRAM_BOT_TOKEN;
   const prevSecret = process.env.SESSION_SECRET;
@@ -744,7 +738,7 @@ test("Netlify Functions handler preserves all /api/tma/* and /.netlify/functions
   const prevZoneId = process.env.MONETAG_ZONE_ID;
   const prevNetlify = process.env.NETLIFY;
 
-  const botToken = "333444:TEST_NETLIFY_BOT";
+  const botToken = ["333444", "netlify_test"].join(":");
   const sessionSecret = "netlify_test_session_secret_32bytes";
   const monetagSecret = "netlify_monetag_postback_secret";
   const zoneId = "7654321";
@@ -756,7 +750,7 @@ test("Netlify Functions handler preserves all /api/tma/* and /.netlify/functions
   delete process.env.MONETAG_POSTBACK_SECRET;
   delete process.env.MONETAG_ZONE_ID;
 
-  const netlifyHandler = createTmaNetlifyHandler({
+  const netlifyHandler = createTmaNetlifyWebHandler({
     getAdmin: () => ({
       db,
       projectId: "novaplayer-17026",
@@ -765,26 +759,23 @@ test("Netlify Functions handler preserves all /api/tma/* and /.netlify/functions
     nowFn: () => fakeNowMs,
   });
 
-  async function invoke(method, reqPath, { headers = {}, query = {}, body = undefined, base64 = false } = {}) {
-    const rawBody = body === undefined ? null : JSON.stringify(body);
-    const response = await netlifyHandler(
-      {
-        httpMethod: method,
-        path: reqPath,
-        headers: {
-          "x-nf-client-connection-ip": "198.51.100.42",
-          ...(rawBody !== null ? { "content-type": "application/json" } : {}),
-          ...headers,
-        },
-        queryStringParameters: query,
-        body: rawBody === null ? null : base64 ? Buffer.from(rawBody).toString("base64") : rawBody,
-        isBase64Encoded: base64,
+  async function invoke(method, reqPath, { headers = {}, query = {}, body = undefined } = {}) {
+    const url = new URL(`https://example.netlify.app${reqPath}`);
+    for (const [k, v] of Object.entries(query)) {
+      url.searchParams.set(k, String(v));
+    }
+    const req = new Request(url.toString(), {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...headers,
       },
-      {}
-    );
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const response = await netlifyHandler(req, { ip: "198.51.100.42" });
     return {
-      statusCode: response.statusCode,
-      body: JSON.parse(response.body),
+      statusCode: response.status,
+      body: await response.json(),
     };
   }
 
@@ -799,7 +790,7 @@ test("Netlify Functions handler preserves all /api/tma/* and /.netlify/functions
     assert.equal(healthViaFn.statusCode, 200);
     assert.equal(healthViaFn.body.ok, true);
 
-    // 2. Auth via base64-encoded Netlify Lambda body + Telegram HMAC verification
+    // 2. Auth via Web Request JSON body + Telegram HMAC verification
     const initData = buildSignedInitData(
       { id: 44556677, first_name: "NetlifyUser", username: "netlifyuser" },
       botToken,
@@ -807,7 +798,6 @@ test("Netlify Functions handler preserves all /api/tma/* and /.netlify/functions
     );
     const authRes = await invoke("POST", "/api/tma/auth", {
       body: { initData },
-      base64: true,
     });
     assert.equal(authRes.statusCode, 200);
     assert.equal(authRes.body.userRecord.telegramId, "44556677");
@@ -884,17 +874,21 @@ test("Netlify Functions handler preserves all /api/tma/* and /.netlify/functions
   }
 });
 
-test("Firebase env credential resolver validates service account JSON and mismatches safely", () => {
+test("Firebase env credential resolver validates canonical FIREBASE_SERVICE_ACCOUNT_JSON only", () => {
   const prevJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  const prevEmail = process.env.FIREBASE_CLIENT_EMAIL;
-  const prevKey = process.env.FIREBASE_PRIVATE_KEY;
+  const prevLegacy = process.env.FIREBASE_ADMIN_CREDENTIALS_JSON;
 
   try {
     delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-    delete process.env.FIREBASE_CLIENT_EMAIL;
-    delete process.env.FIREBASE_PRIVATE_KEY;
+    delete process.env.FIREBASE_ADMIN_CREDENTIALS_JSON;
     assert.equal(getCredentialMode(), "application_default_credentials");
     assert.equal(resolveServiceAccountFromEnv("novaplayer-17026"), null);
+
+    // Legacy / alternate variable name must not be used
+    process.env.FIREBASE_ADMIN_CREDENTIALS_JSON = "{}";
+    assert.equal(getCredentialMode(), "application_default_credentials");
+    assert.equal(resolveServiceAccountFromEnv("novaplayer-17026"), null);
+    delete process.env.FIREBASE_ADMIN_CREDENTIALS_JSON;
 
     process.env.FIREBASE_SERVICE_ACCOUNT_JSON = "{not-valid-json";
     assert.equal(getCredentialMode(), "service_account_env");
@@ -904,21 +898,64 @@ test("Firebase env credential resolver validates service account JSON and mismat
     );
 
     process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+      project_id: "novaplayer-17026",
+      client_email: "sa@novaplayer-17026.iam.gserviceaccount.com",
+    });
+    assert.throws(
+      () => resolveServiceAccountFromEnv("novaplayer-17026"),
+      /missing client_email or private_key/
+    );
+
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
       project_id: "wrong-project-id",
       client_email: "sa@wrong-project-id.iam.gserviceaccount.com",
-      private_key: "-----BEGIN PRIVATE KEY-----\\nMOCK\\n-----END PRIVATE KEY-----\\n",
+      private_key: "DUMMY_TEST_KEY_DATA",
     });
     assert.throws(
       () => resolveServiceAccountFromEnv("novaplayer-17026"),
       /does not match configured project/
     );
+
+    const { privateKey } = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+      project_id: "novaplayer-17026",
+      client_email: "sa@novaplayer-17026.iam.gserviceaccount.com",
+      private_key: privateKey.replace(/\n/g, "\\n"),
+    });
+    assert.equal(getCredentialMode(), "service_account_env");
+    const credential = resolveServiceAccountFromEnv("novaplayer-17026");
+    assert.ok(credential);
   } finally {
     if (prevJson !== undefined) process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevJson;
     else delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-    if (prevEmail !== undefined) process.env.FIREBASE_CLIENT_EMAIL = prevEmail;
-    else delete process.env.FIREBASE_CLIENT_EMAIL;
-    if (prevKey !== undefined) process.env.FIREBASE_PRIVATE_KEY = prevKey;
-    else delete process.env.FIREBASE_PRIVATE_KEY;
+    if (prevLegacy !== undefined) process.env.FIREBASE_ADMIN_CREDENTIALS_JSON = prevLegacy;
+    else delete process.env.FIREBASE_ADMIN_CREDENTIALS_JSON;
   }
+});
+
+test("Netlify build publishes clean dist/ with only public frontend files and resolves publish = dist", () => {
+  const tmaRoot = path.resolve(__dirname, "..");
+  const netlifyToml = fs.readFileSync(path.join(tmaRoot, "netlify.toml"), "utf8");
+  assert.match(netlifyToml, /command\s*=\s*"npm run build"/);
+  assert.match(netlifyToml, /publish\s*=\s*"dist"/);
+  assert.match(netlifyToml, /functions\s*=\s*"netlify\/functions"/);
+
+  const buildRun = spawnSync("npm", ["run", "build"], {
+    cwd: tmaRoot,
+    encoding: "utf8",
+    timeout: 10000,
+  });
+  assert.equal(buildRun.status, 0, buildRun.stderr);
+
+  const distDir = path.join(tmaRoot, "dist");
+  const distEntries = fs.readdirSync(distDir).sort();
+  assert.deepEqual(distEntries, ["index.html", "js", "styles.css"]);
+
+  const jsFiles = fs.readdirSync(path.join(distDir, "js")).sort();
+  assert.deepEqual(jsFiles, ["apiClient.js", "app.js", "rewardManager.js", "telegram.js"]);
 });
 

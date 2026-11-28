@@ -18,17 +18,88 @@ export function createTmaNetlifyApp({ getAdmin, nowFn } = {}) {
   return app;
 }
 
-export function createTmaNetlifyHandler({ getAdmin, nowFn } = {}) {
+/**
+ * Netlify Functions v2 native ESM Web Request/Response handler wrapping Express via serverless-http.
+ */
+export function createTmaNetlifyWebHandler({ getAdmin, nowFn } = {}) {
   const app = createTmaNetlifyApp({ getAdmin, nowFn });
-  return serverless(app);
+  const lambdaHandler = serverless(app);
+
+  return async function netlifyV2Handler(req, context = {}) {
+    const url = new URL(req.url);
+    const headers = {};
+    req.headers.forEach((value, key) => {
+      headers[key.toLowerCase()] = value;
+    });
+    if (!headers["x-nf-client-connection-ip"] && typeof context?.ip === "string" && context.ip) {
+      headers["x-nf-client-connection-ip"] = context.ip;
+    }
+
+    const queryStringParameters = {};
+    const multiValueQueryStringParameters = {};
+    for (const [k, v] of url.searchParams.entries()) {
+      queryStringParameters[k] = v;
+      if (!multiValueQueryStringParameters[k]) {
+        multiValueQueryStringParameters[k] = [];
+      }
+      multiValueQueryStringParameters[k].push(v);
+    }
+
+    const method = (req.method || "GET").toUpperCase();
+    let body = null;
+    if (method !== "GET" && method !== "HEAD" && req.body !== null && req.body !== undefined) {
+      body = await req.text();
+    }
+
+    const lambdaEvent = {
+      httpMethod: method,
+      path: url.pathname,
+      rawUrl: req.url,
+      rawQuery: url.search.startsWith("?") ? url.search.slice(1) : "",
+      headers,
+      queryStringParameters,
+      multiValueQueryStringParameters,
+      body,
+      isBase64Encoded: false,
+    };
+
+    const result = await lambdaHandler(lambdaEvent, context);
+    const responseHeaders = new Headers();
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        if (v !== undefined) {
+          responseHeaders.set(k, String(v));
+        }
+      }
+    }
+    if (result.multiValueHeaders) {
+      for (const [k, values] of Object.entries(result.multiValueHeaders)) {
+        if (Array.isArray(values)) {
+          responseHeaders.delete(k);
+          for (const val of values) {
+            responseHeaders.append(k, String(val));
+          }
+        }
+      }
+    }
+
+    const responseBody = result.isBase64Encoded
+      ? Buffer.from(result.body || "", "base64")
+      : (result.body ?? "");
+
+    return new Response(responseBody, {
+      status: result.statusCode || 200,
+      headers: responseHeaders,
+    });
+  };
 }
 
 let cachedDefaultHandler = null;
 
-export async function handler(event, context) {
+export default async function handler(req, context) {
   assertSessionSecretConfigured();
   if (!cachedDefaultHandler) {
-    cachedDefaultHandler = createTmaNetlifyHandler();
+    cachedDefaultHandler = createTmaNetlifyWebHandler();
   }
-  return cachedDefaultHandler(event, context);
+  return cachedDefaultHandler(req, context);
 }

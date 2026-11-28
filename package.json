@@ -5,6 +5,8 @@
   "type": "module",
   "description": "NovaPlayer Telegram Mini App with Firebase Auth & Server-Verified Rewards",
   "scripts": {
+    "build": "node scripts/build.mjs",
+    "lint": "node --check server.mjs netlify/functions/tma.mjs scripts/build.mjs server/*.mjs js/*.js",
     "start": "node server.mjs",
     "dev": "node server.mjs",
     "test": "node --test tests/*.test.mjs",
